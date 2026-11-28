@@ -3,13 +3,16 @@
 import math
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from itertools import pairwise
 from statistics import median
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
+from ledger.config import (
+    MAX_SPRINT_DAYS as MAX_SPRINT_DAYS,
+)
 from ledger.config import (
     SEVERITY,
     Config,
@@ -18,14 +21,19 @@ from ledger.config import (
     carry_reasons,
     count_of,
     iteration_root_of,
+    matches_iteration_root,
     metrics_of,
     root_of_iteration,
     show_flow_of,
 )
 from ledger.config import (
+    is_sprint as is_sprint,
+)
+from ledger.config import (
     team_value as _by_team,
 )
 from ledger.replay import (
+    Event,
     History,
     day_end,
     day_start,
@@ -53,9 +61,20 @@ NOT_STARTED_DAY = 3
 GREEN_SHARE = 0.8
 TREND = 6
 NOW = 3
-MAX_SPRINT_DAYS = 42
 CLOSED = ("Completed", "Removed")
 _DAY_US = 86_400_000_000
+
+Actor = Literal["ours", "other_roster", "external", "unassigned"]
+BuilderActor = Literal["ours", "other_roster", "external"]
+NoticeKind = Literal[
+    "no_build_state",
+    "external_handoff_ours",
+    "external_handoff_away",
+    "roster_handoff",
+    "shared_roster",
+    "proposed_with_active_kids",
+    "reopened",
+]
 
 
 def _norm_email(value: str | None) -> str:
@@ -102,14 +121,6 @@ def level_of(
     return "tasks" if prow is not None and prow["type"] in levels.get("stories", []) else "stories"
 
 
-def is_sprint(it: dict) -> bool:
-    """A dated iteration of 1..MAX_SPRINT_DAYS days (longer ones are releases or PIs)."""
-    if not (it.get("start") and it.get("end")):
-        return False
-    days = (date.fromisoformat(it["end"]) - date.fromisoformat(it["start"])).days + 1
-    return 1 <= days <= MAX_SPRINT_DAYS
-
-
 def _emails(people: list[Person], team: str) -> set[str]:
     return {e.lower() for p in people if p.team.lower() == team.lower() for e in p.emails if e}
 
@@ -153,6 +164,17 @@ def _working_days(person: Person, start: date, end: date) -> list[date]:
     return days
 
 
+class _Rates(NamedTuple):
+    our_b: int
+    non_ours_b: int
+    other_roster_b: int
+    ext_b: int
+    unass_b: int
+    our_p: int
+    non_ours_p: int
+    unass_p: int
+
+
 @dataclass(frozen=True, slots=True)
 class _Totals:
     our_build_us: int = 0
@@ -163,7 +185,7 @@ class _Totals:
     our_prot_us: int = 0
     non_ours_prot_us: int = 0
     unassigned_prot_us: int = 0
-    last_builder: frozenset[str] = frozenset()
+    last_builder: frozenset[BuilderActor] = frozenset()
 
     @property
     def total_build_us(self) -> int:
@@ -173,25 +195,22 @@ class _Totals:
     def total_prot_us(self) -> int:
         return self.our_prot_us + self.non_ours_prot_us + self.unassigned_prot_us
 
-    def add(
-        self, dt: int, rates: tuple[int, int, int, int, int, int, int, int], active_b: frozenset[str]
-    ) -> "_Totals":
-        d_ob, d_nb, d_rb, d_eb, d_ub, d_op, d_np, d_up = rates
+    def add(self, dt: int, rates: _Rates, active_b: frozenset[BuilderActor]) -> "_Totals":
         return _Totals(
-            self.our_build_us + dt * d_ob,
-            self.non_ours_build_us + dt * d_nb,
-            self.other_roster_build_us + dt * d_rb,
-            self.ext_build_us + dt * d_eb,
-            self.unassigned_build_us + dt * d_ub,
-            self.our_prot_us + dt * d_op,
-            self.non_ours_prot_us + dt * d_np,
-            self.unassigned_prot_us + dt * d_up,
+            self.our_build_us + dt * rates.our_b,
+            self.non_ours_build_us + dt * rates.non_ours_b,
+            self.other_roster_build_us + dt * rates.other_roster_b,
+            self.ext_build_us + dt * rates.ext_b,
+            self.unassigned_build_us + dt * rates.unass_b,
+            self.our_prot_us + dt * rates.our_p,
+            self.non_ours_prot_us + dt * rates.non_ours_p,
+            self.unassigned_prot_us + dt * rates.unass_p,
             active_b if active_b else self.last_builder,
         )
 
 
 def builder_owned_at_totals(tot: _Totals) -> bool | None:
-    """Core builder ownership predicate (§4.6 Step 3)."""
+    """Core builder ownership predicate from cumulative build and protected-state totals."""
     if tot.total_build_us > 0:
         if tot.our_build_us == 0:
             return False
@@ -201,12 +220,12 @@ def builder_owned_at_totals(tot: _Totals) -> bool | None:
     return None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _Interval:
     lo: int
     hi: int
-    rates: tuple[int, int, int, int, int, int, int, int]
-    active_builders: frozenset[str]
+    rates: _Rates
+    active_builders: frozenset[BuilderActor]
     person_b_emails: frozenset[str]
     person_p_emails: frozenset[str]
     ours: bool
@@ -221,11 +240,11 @@ class _Interval:
     state: str
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _ItemGrid:
-    pts: list[int]
-    ivs: list[_Interval]
-    prefix: list[_Totals]
+    pts: tuple[int, ...]
+    ivs: tuple[_Interval, ...]
+    prefix: tuple[_Totals, ...]
 
     def totals(self, t_us: int) -> _Totals:
         """Exact cumulative totals over (-inf, t_us) in O(log K)."""
@@ -250,21 +269,62 @@ class _ItemGrid:
         iv = self.interval_at_tick(u)
         return iv.ours if iv is not None else False
 
+    def span_ivs(self, lo_us: int, hi_us: int) -> tuple[_Interval, ...]:
+        """Intervals overlapping [lo_us, hi_us)."""
+        if not self.ivs or hi_us <= lo_us or hi_us <= self.pts[0] or lo_us >= self.pts[-1]:
+            return ()
+        j0 = max(0, bisect_right(self.pts, lo_us) - 1)
+        j1 = min(len(self.ivs), bisect_left(self.pts, hi_us))
+        return self.ivs[j0:j1]
+
     def person_us(self, emails: set[str], lo_us: int | None, hi_us: int, *, protected: bool = False) -> int:
         if not self.ivs or not emails:
             return 0
         start = self.pts[0] if lo_us is None else max(lo_us, self.pts[0])
         end = min(hi_us, self.pts[-1])
-        if end <= start:
-            return 0
-        j0, j1 = max(0, bisect_right(self.pts, start) - 1), min(len(self.ivs), bisect_left(self.pts, end))
         total = 0
-        for j in range(j0, j1):
-            iv = self.ivs[j]
+        for iv in self.span_ivs(start, end):
             pset = iv.person_p_emails if protected else iv.person_b_emails
             if pset and not pset.isdisjoint(emails):
                 total += min(iv.hi, end) - max(iv.lo, start)
         return total
+
+
+@dataclass(frozen=True, slots=True)
+class _BoardIndex:
+    hist: dict[int, History]
+    children: dict[int, set[int]]
+    it_map: dict[str, dict]
+    sprint_at: dict[str, dict]
+    root_cache: dict[str, str]
+    peers: dict[str, "_Team"]
+
+
+def _fmt_build_days(us: int) -> str:
+    days = us / _DAY_US
+    if 0 < days < 0.05:
+        return "<0.1 day"
+    rounded = round(days, 1)
+    return "1 day" if rounded == 1.0 else f"{rounded:.1f} days"
+
+
+def _notice(
+    kind: NoticeKind,
+    item_id: int,
+    sprint: dict,
+    person: str,
+    text: str,
+    other_teams: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "id": item_id,
+        "sprint": sprint["name"],
+        "sprint_path": sprint["path"],
+        "person": person,
+        "text": text,
+        **({"other_teams": other_teams} if other_teams else {}),
+    }
 
 
 def _default_obs_end(data: dict, hist_map: dict[int, History], tz, extra_us: int = 0) -> int:
@@ -291,26 +351,31 @@ class _Team:
         team: str,
         *,
         obs_end: int | None = None,
-        _shared: dict[str, Any] | None = None,
+        min_obs_end: int = 0,
+        _index: _BoardIndex | None = None,
     ):
         self.cfg, self.data, self.people, self.team = cfg, data, people, team
         self.tz = local_tz(cfg.timezone)
-        if _shared is not None:
-            self.hist: dict[int, History] = _shared["hist"]
-            self.children: dict[int, set[int]] = _shared["children"]
-            self.it_map: dict[str, dict] = _shared["it_map"]
-            self.sprint_at: dict[str, dict] = _shared["sprint_at"]
-            self._root_cache: dict[str, str] = _shared["root_cache"]
-        else:
-            self.hist = histories(data, cfg.not_delivered_reasons)
-            self.children = {}
+        if _index is None:
+            hist = histories(data, cfg.not_delivered_reasons)
+            children: dict[int, set[int]] = {}
             for r in data["revisions"]:
                 if r["parent"] is not None:
-                    self.children.setdefault(r["parent"], set()).add(r["id"])
-            self.it_map = {it["path"]: it for it in data.get("iterations") or () if it.get("path")}
-            self.sprint_at = {p: s for p, s in self.it_map.items() if is_sprint(s)}
-            self._root_cache = {}
-        self.obs_end = obs_end if obs_end is not None else _default_obs_end(data, self.hist, self.tz)
+                    children.setdefault(r["parent"], set()).add(r["id"])
+            it_map = {it["path"]: it for it in data.get("iterations") or () if it.get("path")}
+            sprint_at = {p: s for p, s in it_map.items() if is_sprint(s)}
+            _index = _BoardIndex(hist, children, it_map, sprint_at, {}, {})
+        self._index = _index
+        self.hist = _index.hist
+        self.children = _index.children
+        self.it_map = _index.it_map
+        self.sprint_at = _index.sprint_at
+        self._root_cache = _index.root_cache
+        self.obs_end = (
+            obs_end
+            if obs_end is not None
+            else _default_obs_end(data, self.hist, self.tz, extra_us=min_obs_end)
+        )
         self.count = count_of(cfg, team)
         self._count_set = set(self.count) if isinstance(self.count, list) else None
         levels = data.get("levels") or {}
@@ -328,23 +393,21 @@ class _Team:
         self.names = {
             e.lower(): p.name for p in people if p.team.lower() == team.lower() for e in p.emails if e
         }
+        self._other_teams = tuple(
+            sorted({p.team.upper() for p in people if p.team and p.team.lower() != team.lower()})
+        )
         self._grids: dict[int, _ItemGrid] = {}
-        self._peer_cache: dict[str, _Team] = {}
+        self._index.peers[team.upper()] = self
 
     def peer(self, other_team: str) -> "_Team":
         key = other_team.upper()
-        if key not in self._peer_cache:
-            shared = {
-                "hist": self.hist,
-                "children": self.children,
-                "it_map": self.it_map,
-                "sprint_at": self.sprint_at,
-                "root_cache": self._root_cache,
-            }
-            self._peer_cache[key] = _Team(
-                self.data, self.cfg, self.people, key, obs_end=self.obs_end, _shared=shared
+        if key == self.team.upper():
+            return self
+        if key not in self._index.peers:
+            self._index.peers[key] = _Team(
+                self.data, self.cfg, self.people, key, obs_end=self.obs_end, _index=self._index
             )
-        return self._peer_cache[key]
+        return self._index.peers[key]
 
     def root_of(self, path: str) -> str:
         if path not in self._root_cache:
@@ -354,11 +417,27 @@ class _Team:
     def same_iteration_root(self, later: dict, sprint: dict) -> bool:
         return self.root_of(later["path"]) == self.root_of(sprint["path"])
 
-    def actor_class(self, assigned: str | None) -> str:
+    def actor_class(self, assigned: str | None) -> Actor:
         a = _norm_email(assigned)
         if not a:
             return "unassigned"
         return "ours" if a in self.emails else ("other_roster" if a in self.all_roster_emails else "external")
+
+    def _assigned_emails(self, rows: Sequence[dict], fallback: dict | None = None) -> set[str]:
+        if emails := {a for row in rows if (a := _norm_email(row["assigned"]))}:
+            return emails
+        return {fa} if fallback is not None and (fa := _norm_email(fallback["assigned"])) else set()
+
+    def _builder_actors(self, emails: set[str]) -> set[BuilderActor]:
+        return {
+            "ours" if a in self.emails else ("other_roster" if a in self.all_roster_emails else "external")
+            for a in emails
+        }
+
+    def _actors_ours(self, actors: set[BuilderActor], tick_tot: _Totals) -> bool:
+        if "ours" in actors:
+            return True
+        return False if (actors & {"other_roster", "external"}) else bool(builder_owned_at_totals(tick_tot))
 
     def _is_counted_row(self, row: dict | None, parent_row: dict | None) -> bool:
         if row is None:
@@ -390,12 +469,8 @@ class _Team:
         row = h.state_before(t_us, self.obs_end)
         return row is not None and self._is_counted_row(row, self._parent_row(row, t_us, before=True))
 
-    def is_counted_at_event(self, h: History, ev: tuple[int, int, dict]) -> bool:
-        return self._is_counted_row(ev[2], self._parent_row(ev[2], ev[1], before=True))
-
-    def is_counted_at_interval(self, h: History, lo: int) -> bool:
-        row = h.state_at_us(lo, self.obs_end)
-        return row is not None and self._is_counted_row(row, self._parent_row(row, lo, before=False))
+    def is_counted_at_event(self, h: History, ev: Event) -> bool:
+        return self._is_counted_row(ev.row, self._parent_row(ev.row, ev.t_eff, before=True))
 
     def kids_before(self, h: History, t_us: int) -> list[tuple[History, dict]]:
         if self.count == "tasks":
@@ -413,7 +488,7 @@ class _Team:
         r: dict | None,
         open_kids: list[dict],
         deliv_kids: list[dict],
-        b_actors: set[str],
+        b_actors: set[BuilderActor],
         tick_tot: _Totals,
     ) -> bool:
         w, ho, te = self._wait_set, self._hold_set, self._test_set
@@ -424,44 +499,22 @@ class _Team:
         if is_building_state(r, w, ho, te):
             if open_kids:
                 if any(is_building_state(kr, w, ho, te) for kr in open_kids):
-                    if "ours" in b_actors:
-                        return True
-                    return (
-                        False
-                        if (b_actors & {"other_roster", "external"})
-                        else bool(builder_owned_at_totals(tick_tot))
-                    )
+                    return self._actors_ours(b_actors, tick_tot)
                 if any(is_protected(kr, w, ho, te) for kr in open_kids):
                     return bool(builder_owned_at_totals(tick_tot))
-                child_ac = {
-                    self.actor_class(kr["assigned"]) for kr in open_kids if _norm_email(kr["assigned"])
-                }
-                if "ours" in child_ac:
-                    return True
-                if child_ac & {"other_roster", "external"}:
-                    return False
+                child_ac = self._builder_actors(self._assigned_emails(open_kids))
+                if child_ac:
+                    return "ours" in child_ac
                 bo = builder_owned_at_totals(tick_tot)
                 return bo if bo is not None else self.actor_class(r["assigned"]) == "ours"
             if deliv_kids:
                 if (bo := builder_owned_at_totals(tick_tot)) is not None:
                     return bo
-                child_ac = {
-                    self.actor_class(kr["assigned"]) for kr in deliv_kids if _norm_email(kr["assigned"])
-                }
-                ra = _norm_email(r["assigned"])
-                return "ours" in (child_ac or ({self.actor_class(ra)} if ra else set()))
-            ac = self.actor_class(r["assigned"])
-            if ac == "ours":
-                return True
-            return False if ac in ("other_roster", "external") else bool(builder_owned_at_totals(tick_tot))
+                return "ours" in self._builder_actors(self._assigned_emails(deliv_kids, r))
+            return self._actors_ours(self._builder_actors(self._assigned_emails([r])), tick_tot)
         # Unprotected Proposed
         open_unprot = [kr for kr in open_kids if not is_protected(kr, w, ho, te)]
-        child_ac = {self.actor_class(kr["assigned"]) for kr in open_unprot if _norm_email(kr["assigned"])}
-        ra = _norm_email(r["assigned"])
-        actors = child_ac or ({self.actor_class(ra)} if ra else set())
-        if "ours" in actors:
-            return True
-        return False if (actors & {"other_roster", "external"}) else bool(builder_owned_at_totals(tick_tot))
+        return self._actors_ours(self._builder_actors(self._assigned_emails(open_unprot, r)), tick_tot)
 
     def grid(self, h: History) -> _ItemGrid:
         if (cached := self._grids.get(h.id)) is not None:
@@ -469,7 +522,7 @@ class _Team:
         obs_end = self.obs_end
         h_n = bisect_left(h.times_us, obs_end)
         if h_n == 0:
-            self._grids[h.id] = _ItemGrid([], [], [_Totals()])
+            self._grids[h.id] = _ItemGrid((), (), (_Totals(),))
             return self._grids[h.id]
 
         ts_set: set[int] = set(h.times_us[:h_n])
@@ -525,22 +578,19 @@ class _Team:
 
             is_cnt = r is not None and self._is_counted_row(r, self._parent_row(r, lo, before=False))
             d_ob = d_nb = d_rb = d_eb = d_ub = d_op = d_np = d_up = 0
-            active_b: frozenset[str] = frozenset()
+            active_b: frozenset[BuilderActor] = frozenset()
             pb_emails: frozenset[str] = frozenset()
             pp_emails: frozenset[str] = frozenset()
-            b_actors: set[str] = set()
+            b_actors: set[BuilderActor] = set()
             has_work = is_our_b = prot_accum = False
+            prot_emails: set[str] | None = None
 
             if r is not None and is_building_state(r, w, ho, te):
                 build_kids = [kr for kr in open_kids if is_building_state(kr, w, ho, te)]
                 if (not open_kids and not deliv_kids) or build_kids:
                     has_work = True
-                    emails_b = (
-                        {a for kr in build_kids if (a := _norm_email(kr["assigned"]))}
-                        if open_kids
-                        else ({ra} if (ra := _norm_email(r["assigned"])) else set())
-                    )
-                    b_actors = {self.actor_class(a) for a in emails_b}
+                    emails_b = self._assigned_emails(build_kids) if open_kids else self._assigned_emails([r])
+                    b_actors = self._builder_actors(emails_b)
                     if "ours" in b_actors:
                         d_ob, is_our_b = 1, True
                         pb_emails = frozenset(a for a in emails_b if a in self.emails)
@@ -551,36 +601,25 @@ class _Team:
                         d_ub = 1
                     else:
                         active_b = frozenset(b_actors)
-                elif open_kids and any(is_protected(kr, w, ho, te) for kr in open_kids):
-                    has_work = prot_accum = True
-                    emails_p = {
-                        a
-                        for kr in open_kids
-                        if is_protected(kr, w, ho, te) and (a := _norm_email(kr["assigned"]))
-                    }
-                    p_actors = {self.actor_class(a) for a in emails_p}
-                    if "ours" in p_actors:
-                        d_op = 1
-                        pp_emails = frozenset(a for a in emails_p if a in self.emails)
-                    d_np = int(bool(p_actors & {"other_roster", "external"}))
-                    d_up = int(not p_actors)
+                elif prot_kids := [kr for kr in open_kids if is_protected(kr, w, ho, te)]:
+                    prot_emails = self._assigned_emails(prot_kids)
             elif r is not None and is_protected(r, w, ho, te):
-                has_work = prot_accum = True
                 qual = [kr for kr in open_kids if is_protected(kr, w, ho, te) or is_active(kr)]
-                emails_p = (
-                    {a for kr in qual if (a := _norm_email(kr["assigned"]))}
-                    if qual
-                    else ({ra} if (ra := _norm_email(r["assigned"])) else set())
-                )
-                p_actors = {self.actor_class(a) for a in emails_p}
+                prot_emails = self._assigned_emails(qual) if qual else self._assigned_emails([r])
+
+            if prot_emails is not None:
+                has_work = prot_accum = True
+                p_actors = self._builder_actors(prot_emails)
                 if "ours" in p_actors:
                     d_op = 1
-                    pp_emails = frozenset(a for a in emails_p if a in self.emails)
+                    pp_emails = frozenset(a for a in prot_emails if a in self.emails)
                 d_np = int(bool(p_actors & {"other_roster", "external"}))
                 d_up = int(not p_actors)
 
-            rates = (d_ob, d_nb, d_rb, d_eb, d_ub, d_op, d_np, d_up)
+            rates = _Rates(d_ob, d_nb, d_rb, d_eb, d_ub, d_op, d_np, d_up)
             segs: list[tuple[int, int]] = [(lo, hi)]
+            # Branch-2 crossing split: when no build time exists yet, protected-only ownership
+            # (`our_prot >= non_ours_prot + unassigned_prot`) can flip sign mid-interval at t_cross.
             if prot_accum and tot.total_build_us == 0:
                 if d_op == 1 and d_np == 0 and d_up == 0:
                     deficit = (tot.non_ours_prot_us + tot.unassigned_prot_us) - tot.our_prot_us
@@ -597,34 +636,35 @@ class _Team:
             is_h = r is not None and is_held(r, ho)
             it_path, st_name = (r["iteration"], r["state"]) if r is not None else (None, "")
             for s_lo, s_hi in segs:
+                # Probe 1 us into the constant-rate sub-interval so the tick's own rate is reflected.
                 ours = self._ours_tick(r, open_kids, deliv_kids, b_actors, tot.add(1, rates, active_b))
                 pts.append(s_lo)
                 prefix.append(tot)
                 ivs.append(
                     _Interval(
-                        s_lo,
-                        s_hi,
-                        rates,
-                        active_b,
-                        pb_emails,
-                        pp_emails,
-                        ours,
-                        has_work,
-                        is_our_b,
-                        is_t,
-                        is_w,
-                        is_h,
-                        is_cl,
-                        is_cnt,
-                        it_path,
-                        st_name,
+                        lo=s_lo,
+                        hi=s_hi,
+                        rates=rates,
+                        active_builders=active_b,
+                        person_b_emails=pb_emails,
+                        person_p_emails=pp_emails,
+                        ours=ours,
+                        has_work=has_work,
+                        is_our_builder=is_our_b,
+                        is_test=is_t,
+                        is_waiting=is_w,
+                        is_held=is_h,
+                        is_closed=is_cl,
+                        is_counted=is_cnt,
+                        iteration=it_path,
+                        state=st_name,
                     )
                 )
                 tot = tot.add(s_hi - s_lo, rates, active_b)
 
         pts.append(obs_end)
         prefix.append(tot)
-        self._grids[h.id] = _ItemGrid(pts, ivs, prefix)
+        self._grids[h.id] = _ItemGrid(tuple(pts), tuple(ivs), tuple(prefix))
         return self._grids[h.id]
 
     def totals(self, h: History, t_us: int) -> _Totals:
@@ -633,10 +673,10 @@ class _Team:
     def ours_open(self, h: History, boundary_us: int) -> bool:
         return self.grid(h).ours_at_tick(boundary_us - 1)
 
-    def _branch3_emails(self, h: History, ev: tuple[int, int, dict]) -> set[str]:
+    def _branch3_emails(self, h: History, ev: Event) -> set[str]:
         rev, ev_us, ev_row = ev
         non_cut_kids = [kr for _, kr in self.kids_before(h, ev_us) if not is_cut(kr, self._not_deliv)]
-        if child_emails := {a for kr in non_cut_kids if (a := _norm_email(kr["assigned"]))}:
+        if child_emails := self._assigned_emails(non_cut_kids):
             return child_emails
         if ev_email := _norm_email(ev_row["assigned"]):
             return {ev_email}
@@ -647,20 +687,20 @@ class _Team:
         ev = h.first_delivered_event(self.obs_end)
         if ev is None:
             return False
-        res = builder_owned_at_totals(self.totals(h, ev[1]))
+        res = builder_owned_at_totals(self.totals(h, ev.t_eff))
         return res if res is not None else any(a in self.emails for a in self._branch3_emails(h, ev))
 
     def closed_in(self, h: History, path: str) -> bool:
         ev = h.first_delivered_event(self.obs_end)
-        return ev is not None and ev[2]["iteration"] == path and self.is_counted_at_event(h, ev)
+        return ev is not None and ev.row["iteration"] == path and self.is_counted_at_event(h, ev)
 
-    def build_start(self, h: History, ev: tuple[int, int, dict]) -> int | None:
-        if self.totals(h, ev[1]).our_build_us == 0:
+    def build_start(self, h: History, ev: Event) -> int | None:
+        if self.totals(h, ev.t_eff).our_build_us == 0:
             return None
-        return next((iv.lo for iv in self.grid(h).ivs if iv.lo < ev[1] and iv.is_our_builder), None)
+        return next((iv.lo for iv in self.grid(h).ivs if iv.lo < ev.t_eff and iv.is_our_builder), None)
 
-    def handoff(self, h: History, ev: tuple[int, int, dict], bs: int) -> int:
-        return next((iv.lo for iv in self.grid(h).ivs if bs <= iv.lo < ev[1] and iv.is_test), ev[1])
+    def handoff(self, h: History, ev: Event, bs: int) -> int:
+        return next((iv.lo for iv in self.grid(h).ivs if bs <= iv.lo < ev.t_eff and iv.is_test), ev.t_eff)
 
     def build_us(self, h: History) -> int | None:
         ev = h.first_delivered_event(self.obs_end)
@@ -673,25 +713,30 @@ class _Team:
             if iv.lo < ho and iv.hi > bs and iv.is_our_builder
         )
 
-    def first_ours_owned_active(self, h: History, ev: tuple[int, int, dict]) -> int | None:
-        return next((iv.lo for iv in self.grid(h).ivs if iv.lo < ev[1] and iv.ours and iv.has_work), None)
+    def first_ours_owned_active(self, h: History, ev: Event) -> int | None:
+        return next((iv.lo for iv in self.grid(h).ivs if iv.lo < ev.t_eff and iv.ours and iv.has_work), None)
 
-    def _reopen_floor(self, h: History, boundary_us: int) -> int | None:
+    def _reopen_times(self, h: History, before_us: int | None = None) -> list[int]:
         ev = h.first_delivered_event(self.obs_end)
-        if ev is None or ev[1] >= boundary_us:
-            return None
-        floor, prev_closed, past_ev = None, False, False
-        for rev, t_eff, row in h.visible_events(min(boundary_us, self.obs_end)):
-            if rev == ev[0]:
+        limit = min(before_us, self.obs_end) if before_us is not None else self.obs_end
+        if ev is None or ev.t_eff >= limit:
+            return []
+        reopens: list[int] = []
+        prev_closed = past_ev = False
+        for rev, t_eff, row in h.visible_events(limit):
+            if rev == ev.rev:
                 past_ev = prev_closed = True
                 continue
             if not past_ev:
                 continue
             cur_closed = is_closed(row)
             if prev_closed and not cur_closed:
-                floor = t_eff
+                reopens.append(t_eff)
             prev_closed = cur_closed
-        return floor
+        return reopens
+
+    def _reopen_floor(self, h: History, boundary_us: int) -> int | None:
+        return reopens[-1] if (reopens := self._reopen_times(h, boundary_us)) else None
 
     def episode_start(self, h: History, boundary_us: int) -> tuple[int, int | None] | None:
         """Return (ep_lo, active_start) for an open item with ours_open(h, boundary_us), else None."""
@@ -707,14 +752,10 @@ class _Team:
                 ep_lo = reopen_floor
                 break
             k -= 1
-        active_start: int | None = None
-        idx = max(0, bisect_right(g.pts, ep_lo) - 1)
-        while idx < len(g.ivs) and g.ivs[idx].lo < boundary_us:
-            iv = g.ivs[idx]
-            if iv.hi > ep_lo and iv.has_work:
-                active_start = max(iv.lo, ep_lo)
-                break
-            idx += 1
+        active_start = next(
+            (max(iv.lo, ep_lo) for iv in g.span_ivs(ep_lo, boundary_us) if iv.has_work),
+            None,
+        )
         return ep_lo, active_start
 
     def instants(self, sprint: dict) -> tuple[int, int, int]:
@@ -818,8 +859,19 @@ class _Team:
         cfg_root = iteration_root_of(self.cfg, self.team)
         if cfg_root is not None:
             norm_root = cfg_root.strip().strip("\\")
-            matched = [dict(s) for p, s in self.sprint_at.items() if self.root_of(p) == norm_root]
-            if warnings_out is not None:
+            matched = [
+                dict(s)
+                for p, s in self.sprint_at.items()
+                if matches_iteration_root(p, norm_root, self.root_of(p))
+            ]
+            if not matched and warnings_out is not None:
+                msg = (
+                    f"team {self.team} iteration_root '{cfg_root}' matched no valid sprints in the "
+                    'board cache; check "iteration_root" in config.json'
+                )
+                if msg not in warnings_out:
+                    warnings_out.append(msg)
+            elif warnings_out is not None:
                 for a, b in pairwise(sorted(matched, key=lambda s: (s["start"], s["end"], s["path"]))):
                     if a["start"] <= b["end"] and b["start"] <= a["end"]:
                         msg = (
@@ -844,12 +896,12 @@ class _Team:
                 ev = h.first_delivered_event(self.obs_end)
                 if (
                     ev is not None
-                    and ev[2]["iteration"] in self.sprint_at
+                    and ev.row["iteration"] in self.sprint_at
                     and self.is_counted_at_event(h, ev)
                     and self.owned_delivered(h)
                 ):
-                    owned_items.setdefault(self.root_of(ev[2]["iteration"]), set()).add(h.id)
-                    seen_sprints.add(ev[2]["iteration"])
+                    owned_items.setdefault(self.root_of(ev.row["iteration"]), set()).add(h.id)
+                    seen_sprints.add(ev.row["iteration"])
             cands = {
                 r for r in set(active_us) | set(owned_items) if active_us.get(r, 0) > 0 or owned_items.get(r)
             }
@@ -861,6 +913,15 @@ class _Team:
                 a["start"] <= b["end"] and b["start"] <= a["end"]
                 for a, b in pairwise(sorted(matched, key=lambda s: (s["start"], s["end"], s["path"])))
             ):
+                # Under an inferred root, drop overlapping sprints with zero observed team activity
+                # so sibling sub-team tracks are not pulled in, and advise pinning iteration_root.
+                if warnings_out is not None:
+                    msg = (
+                        f"team {self.team} inferred iteration_root '{team_root}' contains overlapping "
+                        f'sprints; set "iteration_root" for {self.team} in config.json to pin its sprint track'
+                    )
+                    if msg not in warnings_out:
+                        warnings_out.append(msg)
                 overlapped = {
                     s["path"]
                     for s in matched
@@ -884,15 +945,11 @@ class _Team:
             return False
         prev_iv = g.interval_at_tick(t0 - 1)
         prev = prev_iv is not None and prev_iv.iteration == path and prev_iv.is_counted and prev_iv.ours
-        j = max(0, bisect_right(g.pts, t0) - 1)
-        while j < len(g.ivs) and g.ivs[j].lo < upper:
-            iv = g.ivs[j]
-            if iv.hi > t0:
-                cur = iv.iteration == path and iv.is_counted and iv.ours
-                if not prev and cur:
-                    return True
-                prev = cur
-            j += 1
+        for iv in g.span_ivs(t0, upper):
+            cur = iv.iteration == path and iv.is_counted and iv.ours
+            if not prev and cur:
+                return True
+            prev = cur
         return False
 
     def figures(self, sprint: dict, until_us: int | None = None) -> dict[str, list[int]]:
@@ -971,21 +1028,12 @@ class _Team:
                 ):
                     f["added"].append(i)
 
-            if ev is not None:
-                prev_cl = past = False
-                for rev, t_eff, row in h.visible_events(self.obs_end):
-                    if rev == ev[0]:
-                        past = prev_cl = True
-                        continue
-                    if not past:
-                        continue
-                    cur_cl = is_closed(row)
-                    if prev_cl and not cur_cl and s0 <= t_eff < t1:
-                        iv = self.grid(h).interval_at_tick(t_eff)
-                        if iv is not None and iv.is_counted and (iv.ours or self.owned_delivered(h)):
-                            f["reopened"].append(i)
-                            break
-                    prev_cl = cur_cl
+            for t_eff in self._reopen_times(h, t1):
+                if t_eff >= s0:
+                    iv = self.grid(h).interval_at_tick(t_eff)
+                    if iv is not None and iv.is_counted and (iv.ours or self.owned_delivered(h)):
+                        f["reopened"].append(i)
+                        break
         return f
 
     def _last_internal_emails(self, h: History, boundary_us: int, *, protected: bool) -> list[str]:
@@ -1099,23 +1147,14 @@ class _Team:
             return True
         if self.is_counted_at(h, upper_us) and person.name in self.responsible_now_people(h, upper_us):
             return True
-        g = self.grid(h)
-        if not g.ivs:
-            return False
-        j0, j1 = max(0, bisect_right(g.pts, s0) - 1), min(len(g.ivs), bisect_left(g.pts, upper_us))
-        for j in range(j0, j1):
-            iv = g.ivs[j]
-            if (
-                iv.is_counted
-                and iv.hi > s0
-                and iv.lo < upper_us
-                and (
-                    (iv.person_b_emails and not iv.person_b_emails.isdisjoint(p_emails))
-                    or (iv.person_p_emails and not iv.person_p_emails.isdisjoint(p_emails))
-                )
-            ):
-                return True
-        return False
+        return any(
+            iv.is_counted
+            and (
+                (iv.person_b_emails and not iv.person_b_emails.isdisjoint(p_emails))
+                or (iv.person_p_emails and not iv.person_p_emails.isdisjoint(p_emails))
+            )
+            for iv in self.grid(h).span_ivs(s0, upper_us)
+        )
 
     def held_days(self, h: History, sprint: dict) -> int:
         start, end = date.fromisoformat(sprint["start"]), date.fromisoformat(sprint["end"])
@@ -1141,39 +1180,37 @@ class _Team:
         ep = self.episode_start(h, boundary_us)
         return (end_date - self.local_us(ep[1])).days + 1 if ep is not None and ep[1] is not None else None
 
-    def since(self, h: History, boundary_us: int, *, waiting: bool) -> date | None:
+    def _state_run_since(self, h: History, boundary_us: int, pred: Callable[[dict], bool]) -> date | None:
         ep = self.episode_start(h, boundary_us)
         if ep is None:
             return None
-        if not waiting:
-            stamps = [
-                ts
-                for x in [h, *(k for k, _ in self.kids_before(h, boundary_us))]
-                if (ts := x.last_semantic_change_us(boundary_us, self.obs_end)) is not None
-            ]
-            return self.local_us(max(max(stamps), ep[0])) if stamps else None
         start_us = None
         for _, t_eff, row in reversed(h.visible_events(min(boundary_us, self.obs_end))):
-            if not is_waiting(row, self._wait_set):
+            if not pred(row):
                 break
             start_us = t_eff
         return self.local_us(max(start_us, ep[0])) if start_us is not None else None
 
-    def hold_since(self, h: History, boundary_us: int) -> date | None:
+    def since(self, h: History, boundary_us: int, *, waiting: bool) -> date | None:
+        if waiting:
+            return self._state_run_since(h, boundary_us, lambda row: is_waiting(row, self._wait_set))
         ep = self.episode_start(h, boundary_us)
         if ep is None:
             return None
-        start_us = None
-        for _, t_eff, row in reversed(h.visible_events(min(boundary_us, self.obs_end))):
-            if row["state"] not in self._hold_set:
-                break
-            start_us = t_eff
-        return self.local_us(max(start_us, ep[0])) if start_us is not None else None
+        stamps = [
+            ts
+            for x in [h, *(k for k, _ in self.kids_before(h, boundary_us))]
+            if (ts := x.last_semantic_change_us(boundary_us, self.obs_end)) is not None
+        ]
+        return self.local_us(max(max(stamps), ep[0])) if stamps else None
+
+    def hold_since(self, h: History, boundary_us: int) -> date | None:
+        return self._state_run_since(h, boundary_us, lambda row: row["state"] in self._hold_set)
 
     def parent_title(self, h: History, t1_us: int, *, delivered: bool = False) -> str:
         ev = h.first_delivered_event(self.obs_end) if delivered else None
         parent = (
-            ev[2]["parent"] if ev is not None else (h.state_before(t1_us, self.obs_end) or {}).get("parent")
+            ev.row["parent"] if ev is not None else (h.state_before(t1_us, self.obs_end) or {}).get("parent")
         )
         if parent is None:
             return "Other"
@@ -1184,16 +1221,14 @@ class _Team:
 
     def members(
         self,
-        people: list[Person],
-        team: str,
         sprints: list[dict],
         sprint: dict,
         days_off: dict[str, dict[date, float]],
     ) -> list[dict]:
         start, end = date.fromisoformat(sprint["start"]), date.fromisoformat(sprint["end"])
         found = []
-        for p in sorted(people, key=lambda p: p.name):
-            days = _working_days(p, start, end) if p.team.lower() == team.lower() else []
+        for p in sorted(self.people, key=lambda p: p.name):
+            days = _working_days(p, start, end) if p.team.lower() == self.team.lower() else []
             if days:
                 off = sum(days_off.get(p.name, {}).get(d, 0.0) for d in days)
                 found.append(
@@ -1206,12 +1241,10 @@ class _Team:
                 )
         return found
 
-    def window_available(
-        self, group: list[dict], people: list[Person], team: str, days_off: dict[str, dict[date, float]]
-    ) -> float:
+    def window_available(self, group: list[dict], days_off: dict[str, dict[date, float]]) -> float:
         total = 0.0
-        for p in people:
-            if p.team.lower() != team.lower():
+        for p in self.people:
+            if p.team.lower() != self.team.lower():
                 continue
             days = {
                 d
@@ -1324,66 +1357,117 @@ class _Team:
             "waiting_share": self.lifetime_waiting_share(ids),
         }
 
-    def _recipient(self, h: History, at_us: int, *, delivered: bool) -> tuple[str, str | None]:
-        other_teams = sorted(
-            {p.team.upper() for p in self.people if p.team and p.team.lower() != self.team.lower()}
-        )
+    def _recipient(self, h: History, at_us: int, *, delivered: bool) -> tuple[Actor, str | None]:
         if delivered:
             ev = h.first_delivered_event(self.obs_end)
             if ev is None:
                 return "unassigned", None
-            if winners := [o for o in other_teams if self.peer(o).owned_delivered(h)]:
+            if winners := [o for o in self._other_teams if self.peer(o).owned_delivered(h)]:
                 counted = [o for o in winners if self.peer(o).is_counted_at_event(h, ev)]
                 return "other_roster", (counted or winners)[0]
-            tot = self.totals(h, ev[1])
+            tot = self.totals(h, ev.t_eff)
             if tot.ext_build_us > 0:
                 return "external", None
-            for a in self._branch3_emails(h, ev):
+            for a in sorted(self._branch3_emails(h, ev)):
                 if (cls := self.actor_class(a)) in ("other_roster", "external"):
                     return cls, self.email_to_team.get(a) if cls == "other_roster" else None
             return ("external", None) if tot.non_ours_prot_us > 0 else ("unassigned", None)
 
-        if winners := [o for o in other_teams if self.peer(o).ours_open(h, at_us)]:
+        if winners := [o for o in self._other_teams if self.peer(o).ours_open(h, at_us)]:
             counted = [o for o in winners if self.peer(o).is_counted_at(h, at_us)]
             return "other_roster", (counted or winners)[0]
+        tot = self.totals(h, at_us)
         if (r := h.state_before(at_us, self.obs_end)) is not None:
-            for kr in [kr for _, kr in self.kids_before(h, at_us) if not is_closed(kr)] + [r]:
+            w, ho, te = self._wait_set, self._hold_set, self._test_set
+            open_kids = [kr for _, kr in self.kids_before(h, at_us) if not is_closed(kr)]
+            in_prot = is_protected(r, w, ho, te) or (
+                is_building_state(r, w, ho, te)
+                and any(is_protected(kr, w, ho, te) for kr in open_kids)
+                and not any(is_building_state(kr, w, ho, te) for kr in open_kids)
+            )
+            if in_prot and tot.ext_build_us > 0:
+                return "external", None
+            for kr in [*open_kids, r]:
                 if (a := _norm_email(kr["assigned"])) and (cls := self.actor_class(a)) in (
                     "other_roster",
                     "external",
                 ):
                     return cls, self.email_to_team.get(a) if cls == "other_roster" else None
-        return "unassigned", None
+        return ("external", None) if tot.ext_build_us > 0 else ("unassigned", None)
+
+    def has_proposed_active_kids(self, h: History, path: str, boundary_us: int) -> dict | None:
+        if self.count == "tasks":
+            return None
+        row = h.state_before(boundary_us, self.obs_end)
+        if (
+            row is not None
+            and row["iteration"] == path
+            and self.is_counted_at(h, boundary_us)
+            and row["category"] == "Proposed"
+            and any(
+                not is_closed(kr) and is_active(kr) and self.actor_class(kr["assigned"]) == "ours"
+                for _, kr in self.kids_before(h, boundary_us)
+            )
+        ):
+            return row
+        return None
 
     def notices_for_sprint(self, sprint: dict, f: dict, open_credited: set[int]) -> list[dict]:
-        """Non-actionable DM hygiene and handoff notices (§5.10)."""
+        """Non-actionable DM hygiene and handoff notices for a closed sprint."""
         s0, _, t1 = self.instants(sprint)
         path = sprint["path"]
         notices: list[dict] = []
         seen: set[tuple[str, int, str]] = set()
 
-        def emit(kind: str, item_id: int, text: str, other_teams: list[str] | None = None) -> None:
+        def emit(kind: NoticeKind, item_id: int, text: str, other_teams: list[str] | None = None) -> None:
             if (key := (path, item_id, kind)) in seen:
                 return
             seen.add(key)
             notices.append(
-                {
-                    "kind": kind,
-                    "id": item_id,
-                    "sprint": sprint["name"],
-                    "sprint_path": path,
-                    "person": self.owner(self.hist[item_id], t1),
-                    "text": text,
-                    **({"other_teams": other_teams} if other_teams else {}),
-                }
+                _notice(kind, item_id, sprint, self.owner(self.hist[item_id], t1), text, other_teams)
             )
+
+        def emit_handoff(
+            item_id: int, h: History, probe_us: int, *, delivered: bool, ev: Event | None = None
+        ) -> None:
+            cls, rteam = self._recipient(h, probe_us, delivered=delivered)
+            if cls == "other_roster":
+                if rteam:
+                    ot = self.peer(rteam)
+                    counted = (
+                        (ot.owned_delivered(h) and ev is not None and ot.is_counted_at_event(h, ev))
+                        if delivered
+                        else (ot.ours_open(h, probe_us) and ot.is_counted_at(h, probe_us))
+                    )
+                    suffix = f"(counted for {rteam})" if counted else f"(not counted for {self.team})"
+                    emit(
+                        "roster_handoff",
+                        item_id,
+                        f"#{item_id} was handed over to team {rteam} {suffix}.",
+                        [rteam],
+                    )
+                else:
+                    emit(
+                        "roster_handoff",
+                        item_id,
+                        f"#{item_id} was handed over to a roster member with no team in team.csv "
+                        f"(not counted for {self.team}).",
+                    )
+            elif cls == "external":
+                our_b_us = self.totals(h, probe_us).our_build_us
+                built = f" (our team built {_fmt_build_days(our_b_us)})" if our_b_us > 0 else ""
+                emit(
+                    "external_handoff_away",
+                    item_id,
+                    f"#{item_id} was handed off outside our roster{built} and is not counted for {self.team}.",
+                )
 
         deliv_set, planned_set = set(f["delivered"]), set(f["planned"])
         for i in f["delivered"]:
             h = self.hist[i]
             if (ev := h.first_delivered_event(self.obs_end)) is None:
                 continue
-            tot = self.totals(h, ev[1])
+            tot = self.totals(h, ev.t_eff)
             if tot.our_build_us == 0:
                 emit(
                     "no_build_state",
@@ -1401,45 +1485,22 @@ class _Team:
             if i not in deliv_set:
                 if (
                     ev is not None
-                    and ev[1] >= s0
-                    and ev[2]["iteration"] == path
+                    and ev.t_eff >= s0
+                    and ev.row["iteration"] == path
                     and self.is_counted_at_event(h, ev)
                     and not self.owned_delivered(h)
-                    and (i in planned_set or self.totals(h, ev[1]).our_build_us > 0)
+                    and (i in planned_set or self.totals(h, ev.t_eff).our_build_us > 0)
                 ):
-                    cls, rteam = self._recipient(h, ev[1], delivered=True)
-                    if cls == "other_roster" and rteam:
-                        ot = self.peer(rteam)
-                        suffix = (
-                            f"(counted for {rteam})"
-                            if ot.owned_delivered(h) and ot.is_counted_at_event(h, ev)
-                            else f"(not counted for {self.team})"
-                        )
-                        emit(
-                            "roster_handoff",
-                            i,
-                            f"#{i} was handed over to team {rteam} {suffix}.",
-                            [rteam],
-                        )
-                    elif cls == "external":
-                        emit(
-                            "external_handoff_away",
-                            i,
-                            f"#{i} was handed off outside our roster and is not counted for {self.team}.",
-                        )
+                    emit_handoff(i, h, ev.t_eff, delivered=True, ev=ev)
                 elif not self.ours_open(h, t1) and (i in planned_set or self.totals(h, t1).our_build_us > 0):
                     g = self.grid(h)
                     prev_iv = g.interval_at_tick(s0 - 1)
                     prev_ours = prev_iv.ours if prev_iv is not None else False
                     flip_iv: _Interval | None = None
-                    j = max(0, bisect_right(g.pts, s0) - 1)
-                    while j < len(g.ivs) and g.ivs[j].lo < t1:
-                        iv = g.ivs[j]
-                        if iv.hi > s0:
-                            if prev_ours and not iv.ours and not iv.is_closed:
-                                flip_iv = iv
-                            prev_ours = iv.ours
-                        j += 1
+                    for iv in g.span_ivs(s0, t1):
+                        if prev_ours and not iv.ours and not iv.is_closed:
+                            flip_iv = iv
+                        prev_ours = iv.ours
                     if flip_iv is not None:
                         row1 = h.state_before(t1, self.obs_end)
                         if i in planned_set or (
@@ -1451,52 +1512,19 @@ class _Team:
                             probe = (
                                 t1 if (row1 is not None and not is_closed(row1)) else min(t1, flip_iv.lo + 1)
                             )
-                            cls, rteam = self._recipient(h, probe, delivered=False)
-                            if cls == "other_roster" and rteam:
-                                ot = self.peer(rteam)
-                                suffix = (
-                                    f"(counted for {rteam})"
-                                    if ot.ours_open(h, probe) and ot.is_counted_at(h, probe)
-                                    else f"(not counted for {self.team})"
-                                )
-                                emit(
-                                    "roster_handoff",
-                                    i,
-                                    f"#{i} was handed over to team {rteam} {suffix}.",
-                                    [rteam],
-                                )
-                            elif cls == "external":
-                                emit(
-                                    "external_handoff_away",
-                                    i,
-                                    f"#{i} was handed off outside our roster and is not counted for {self.team}.",
-                                )
+                            emit_handoff(i, h, probe, delivered=False)
 
-            if self.count != "tasks":
-                row1 = h.state_before(t1, self.obs_end)
-                if (
-                    row1 is not None
-                    and row1["iteration"] == path
-                    and self.is_counted_at(h, t1)
-                    and row1["category"] == "Proposed"
-                    and any(
-                        not is_closed(kr) and is_active(kr) and self.actor_class(kr["assigned"]) == "ours"
-                        for _, kr in self.kids_before(h, t1)
-                    )
-                ):
-                    emit(
-                        "proposed_with_active_kids",
-                        i,
-                        f"#{i} is still {row1['state']} while our team has active child tasks under it.",
-                    )
+            if (row1 := self.has_proposed_active_kids(h, path, t1)) is not None:
+                emit(
+                    "proposed_with_active_kids",
+                    i,
+                    f"#{i} is still {row1['state']} while our team has active child tasks under it.",
+                )
 
-        other_teams = sorted(
-            {p.team.upper() for p in self.people if p.team and p.team.lower() != self.team.lower()}
-        )
-        for i in sorted(deliv_set | open_credited) if other_teams else ():
+        for i in sorted(deliv_set | open_credited) if self._other_teams else ():
             h = self.hist[i]
             also = []
-            for o in other_teams:
+            for o in self._other_teams:
                 ot = self.peer(o)
                 if i in deliv_set and ot.closed_in(h, path) and ot.owned_delivered(h):
                     also.append(o)
@@ -1656,7 +1684,7 @@ def _attention(
 def _status(
     f: dict, carry: list[dict], p85: int | None, waits: dict[int, tuple[str, int]], manual: tuple | None
 ) -> dict:
-    """GREEN/AMBER/RED by planned delivery share, old carry-overs, and long waits (§5.10)."""
+    """GREEN/AMBER/RED by planned delivery share, old carry-overs, and long waits."""
     if manual is not None:
         return {"colour": manual[0], "reason": manual[1], "manual": True}
     denom = len(f["planned"]) - len(f["removed"])
@@ -1699,6 +1727,7 @@ def _hamilton_flow(b_all: int, w_all: int, o_all: int) -> tuple[int, int, int]:
     qw, rw = divmod(100 * w_all, t_all)
     qo, ro = divmod(100 * o_all, t_all)
     parts = {"building": qb, "waiting": qw, "other": qo}
+    # Break remainder ties conservatively toward non-building buckets so building % is never overstated.
     order = sorted((("other", ro, 0), ("waiting", rw, 1), ("building", rb, 2)), key=lambda x: (-x[1], x[2]))
     for k in range(100 - (qb + qw + qo)):
         parts[order[k][0]] += 1
@@ -1722,14 +1751,7 @@ def team_sprint(
     """Compute closed-sprint metrics, pooled 6-sprint flow percentages, DM signals, and notices."""
     tz = local_tz(cfg.timezone)
     end = date.fromisoformat(sprint["end"])
-    eff_obs = (
-        obs_end
-        if obs_end is not None
-        else _default_obs_end(
-            data, histories(data, cfg.not_delivered_reasons), tz, extra_us=to_us(day_end(end, tz)) + 1
-        )
-    )
-    t = _Team(data, cfg, people, team, obs_end=eff_obs)
+    t = _Team(data, cfg, people, team, obs_end=obs_end, min_obs_end=to_us(day_end(end, tz)) + 1)
     s0, t0, t1 = t.instants(sprint)
     sprints = t.sprints(today=today, warnings_out=warnings_out) if sprints is None else sprints
     upto = [s for s in _with(sprints, sprint) if _key(s) <= _key(sprint)]
@@ -1777,7 +1799,7 @@ def team_sprint(
     window_ids = sorted({i for s in window for i in figs[s["path"]]["delivered"]})
     tested = [i for i in window_ids if t.was_tested(t.hist[i])]
     cycle_window = _stats(cycles(window_ids))
-    window_members = {s["path"]: t.members(people, team, sprints, s, days_off) for s in window}
+    window_members = {s["path"]: t.members(sprints, s, days_off) for s in window}
     builds = {
         s["path"]: [
             bus / _DAY_US for i in figs[s["path"]]["delivered"] if (bus := t.build_us(t.hist[i])) is not None
@@ -1794,7 +1816,7 @@ def team_sprint(
         }
 
     def throughput(group: list[dict]) -> float | None:
-        available = t.window_available(group, people, team, days_off)
+        available = t.window_available(group, days_off)
         return sum(len(figs[s["path"]]["delivered"]) for s in group) / available * 10 if available else None
 
     def pooled_pass(group: list[dict]) -> dict[str, Any]:
@@ -2031,14 +2053,7 @@ def _running(
     stale: dict[int, tuple[str, int]] = {}
     opened: list[History] = []
     running_notices: list[dict] = [
-        {
-            "kind": "reopened",
-            "id": i,
-            "sprint": sprint["name"],
-            "sprint_path": sprint["path"],
-            "person": t.owner(t.hist[i], now_us),
-            "text": f"#{i} was reopened.",
-        }
+        _notice("reopened", i, sprint, t.owner(t.hist[i], now_us), f"#{i} was reopened.")
         for i in f["reopened"]
     ]
     for i in sorted(t.hist):
@@ -2046,25 +2061,15 @@ def _running(
         row = h.state_before(now_us, now_us)
         if row is None or is_closed(row):
             continue
-        if (
-            t.count != "tasks"
-            and row["iteration"] == sprint["path"]
-            and t.is_counted_at(h, now_us)
-            and row["category"] == "Proposed"
-            and any(
-                not is_closed(kr) and is_active(kr) and t.actor_class(kr["assigned"]) == "ours"
-                for _, kr in t.kids_before(h, now_us)
-            )
-        ):
+        if (prow := t.has_proposed_active_kids(h, sprint["path"], now_us)) is not None:
             running_notices.append(
-                {
-                    "kind": "proposed_with_active_kids",
-                    "id": i,
-                    "sprint": sprint["name"],
-                    "sprint_path": sprint["path"],
-                    "person": t.owner(h, now_us),
-                    "text": f"#{i} is still {row['state']} while our team has active child tasks under it.",
-                }
+                _notice(
+                    "proposed_with_active_kids",
+                    i,
+                    sprint,
+                    t.owner(h, now_us),
+                    f"#{i} is still {prow['state']} while our team has active child tasks under it.",
+                )
             )
         if not (t.is_counted_at(h, now_us) and t.ours_open(h, now_us)):
             continue
@@ -2255,7 +2260,7 @@ def team_actions(
     p85 = closed["cycle_window"]["p85"] if closed else None
     if running_active:
         run_sprints = t.sprints(today=today)
-        members = t.members(people, team, run_sprints, sprint, days_off)
+        members = t.members(run_sprints, sprint, days_off)
         persons = [
             {
                 "name": m["person"].name,

@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import date
 from itertools import pairwise
-from typing import Any
+from typing import TypedDict
 
 from ledger.replay import local_tz
 
@@ -28,7 +28,7 @@ DEFAULT_MANAGER_METRICS = ("planned", "delivered", "throughput", "build_time", "
 KNOWN_METRICS = (*DEFAULT_MANAGER_METRICS, "po_satisfaction")
 _TEAM_KEYS = {"count", "metrics", "show_flow", "iteration_root"}
 _PERIOD_SEG = re.compile(r"^(?:\d{4}|Q[1-4]|PI[-_ ]?\d+)$", re.I)
-_MAX_SPRINT_DAYS = 42
+MAX_SPRINT_DAYS = 42
 CONFIG_FILE = "config.json"
 TEAM_COLUMNS = ["name", "email", "team", "joined", "left", "allocation"]
 
@@ -123,13 +123,20 @@ def email_index(people: list[Person]) -> dict[str, Person]:
     return {e.lower(): p for p in people for e in p.emails}
 
 
+class TeamConfig(TypedDict, total=False):
+    count: str | list[str]
+    metrics: list[str]
+    show_flow: bool
+    iteration_root: str
+
+
 @dataclass
 class Config:
     organization: str = ""
     project: str = ""
     query: str = ""
     timezone: str = "UTC"
-    teams: dict[str, dict[str, Any]] = field(default_factory=dict)
+    teams: dict[str, TeamConfig] = field(default_factory=dict)
     manager_metrics: list[str] = field(default_factory=lambda: list(DEFAULT_MANAGER_METRICS))
     show_flow: bool = True
     onboarding_sprints: int = 2
@@ -197,8 +204,9 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
             raise ValueError(f"config.json: team {team} show_flow must be a boolean")
         if "iteration_root" in entry:
             ir = entry["iteration_root"]
-            if not isinstance(ir, str) or not ir.strip().strip("\\"):
+            if not isinstance(ir, str) or not (norm := ir.strip().strip("\\")):
                 raise ValueError(f"config.json: team {team} iteration_root must be a non-empty string")
+            entry["iteration_root"] = norm
     local_tz(cfg.timezone)
     return cfg
 
@@ -218,7 +226,7 @@ def team_value(mapping: dict, team: str, default=None):
     return next((v for k, v in mapping.items() if k.lower() == team.lower()), default)
 
 
-def count_of(cfg: Config, team: str):
+def count_of(cfg: Config, team: str) -> str | list[str]:
     """The team's counting level ("stories", "tasks") or list of work item types from
     config.json; "stories" when the team has none."""
     return team_value(cfg.teams, team, {}).get("count") or "stories"
@@ -243,8 +251,20 @@ def _iter_days(it: dict | None) -> int | None:
     return (date.fromisoformat(it["end"]) - date.fromisoformat(it["start"])).days + 1
 
 
+def is_sprint(it: dict | None) -> bool:
+    """A dated iteration of 1..MAX_SPRINT_DAYS days (longer ones are releases or PIs)."""
+    days = _iter_days(it)
+    return days is not None and 1 <= days <= MAX_SPRINT_DAYS
+
+
+def matches_iteration_root(path: str, norm_root: str, root: str) -> bool:
+    """True when `path`'s stripped root equals `norm_root`, or `norm_root` pins a container
+    under `root` (e.g. `Proj\\TeamA\\2026` when `root` is `Proj\\TeamA`)."""
+    return root == norm_root or (path.startswith(norm_root + "\\") and norm_root.startswith(root + "\\"))
+
+
 def root_of_iteration(path: str, iterations: dict[str, dict] | Sequence[dict] | None = None) -> str:
-    """Strip the sprint leaf and intermediate >42-day or year/quarter/PI containers."""
+    """Strip the sprint leaf and intermediate >42-day or year/quarter/PI containers (keeping >=1 segment)."""
     parts = [p for p in path.strip().strip("\\").split("\\") if p]
     if len(parts) <= 1:
         return "\\".join(parts)
@@ -253,18 +273,22 @@ def root_of_iteration(path: str, iterations: dict[str, dict] | Sequence[dict] | 
         if isinstance(iterations, dict)
         else {it["path"]: it for it in (iterations or ()) if it.get("path")}
     )
-    sprints = [
-        (p, date.fromisoformat(it["start"]), date.fromisoformat(it["end"]))
-        for p, it in it_map.items()
-        if (d := _iter_days(it)) is not None and 1 <= d <= _MAX_SPRINT_DAYS
-    ]
+    sprints: list[tuple[str, date, date]] | None = None
     parts.pop()
     while len(parts) > 1:
         cur = "\\".join(parts)
         days = _iter_days(it_map.get(cur))
-        if days is not None and days > _MAX_SPRINT_DAYS:
+        if days is not None and days > MAX_SPRINT_DAYS:
             parts.pop()
         elif days is None and _PERIOD_SEG.match(parts[-1]):
+            # Strip an undated year/quarter/PI container only if its descendant sprints do not overlap
+            # (overlapping children indicate distinct tracks sharing the container); keep >=1 segment.
+            if sprints is None:
+                sprints = [
+                    (p, date.fromisoformat(it["start"]), date.fromisoformat(it["end"]))
+                    for p, it in it_map.items()
+                    if is_sprint(it)
+                ]
             spans = sorted((s, e) for p, s, e in sprints if p.startswith(cur + "\\"))
             if any(a[1] >= b[0] for a, b in pairwise(spans)):
                 break

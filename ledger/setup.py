@@ -11,7 +11,7 @@ from ledger.config import (
     DEFAULT_NOT_DELIVERED,
     Config,
     Person,
-    _iter_days,
+    is_sprint,
     load_config,
     merge_staff,
     parse_staff,
@@ -59,17 +59,13 @@ def count_stats(data: dict, members: dict[str, list[str]], hs: dict[int, History
 def infer_iteration_roots(data: dict, members: dict[str, list[str]]) -> dict[str, str]:
     """Infer container-stripped iteration_root per team from valid dated sprints (1-42 days)."""
     it_map = {it["path"]: it for it in data.get("iterations") or [] if it.get("path")}
-    valid = {p for p, it in it_map.items() if (d := _iter_days(it)) is not None and 1 <= d <= 42}
+    root_for = {p: ir for p, it in it_map.items() if is_sprint(it) and (ir := root_of_iteration(p, it_map))}
     roots: dict[str, str] = {}
     for team, emails in members.items():
         mine = {e.lower() for e in emails}
         counts: dict[str, set[int]] = {}
         for r in data["revisions"]:
-            if (
-                (r.get("assigned") or "").lower() in mine
-                and r.get("iteration") in valid
-                and (root := root_of_iteration(r["iteration"], it_map))
-            ):
+            if (r.get("assigned") or "").lower() in mine and (root := root_for.get(r.get("iteration") or "")):
                 counts.setdefault(root, set()).add(r["id"])
         if counts:
             roots[team] = min(counts, key=lambda root: (-len(counts[root]), root))

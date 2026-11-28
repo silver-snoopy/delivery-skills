@@ -6,7 +6,7 @@ from datetime import date, datetime
 from html import escape, unescape
 from urllib.parse import quote
 
-from ledger.ado import Client, cached_ids, fetch, load_cache, save_cache
+from ledger.ado import AdoError, Client, cached_ids, fetch, load_cache, save_cache
 from ledger.config import (
     DEFAULT_MANAGER_METRICS,
     SEVERITY,
@@ -14,11 +14,15 @@ from ledger.config import (
     Person,
     carry_reasons,
     email_index,
+    is_sprint,
+    iteration_root_of,
     load_config,
     load_report_notes,
+    matches_iteration_root,
     metrics_of,
     read_team,
     reconcile_notes,
+    root_of_iteration,
     show_flow_of,
     write_report_notes,
 )
@@ -37,7 +41,7 @@ from ledger.metrics import (
     team_sprint,
     team_sprints,
 )
-from ledger.replay import compute_observation_bounds, day_end, day_start, local_tz, parse_ts, to_us
+from ledger.replay import compute_observation_bounds, day_end, local_tz, parse_ts, to_us
 from ledger.xlsx import read_vacations, resolve_name
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -277,25 +281,18 @@ def _po_satisfaction(t: dict) -> str:
 def _window_fig(t: dict, key: str, field: str, label: str, unit: str = "") -> str:
     value, before = t[key][field], t[key]["before"]
     is_build = key == "build"
-    if value is None:
-        now_text = now_html = "–"
-        now_val: float | None = None
-    elif is_build and 0 < value < 0.05:
-        now_text, now_html, now_val = "<0.1 day", "&lt;0.1 <small>day</small>", 0.0
-    else:
-        dec = _decimal(value)
-        now_text = _day_count(dec) if unit else dec
-        now_html = re.sub(r" (days?)$", r" <small>\1</small>", now_text)
-        now_val = float(dec)
-    if before is None:
-        prev_text: str | None = None
-        prev_val: float | None = None
-    elif is_build and 0 < before < 0.05:
-        prev_text, prev_val = "<0.1 day", 0.0
-    else:
-        bdec = _decimal(before)
-        prev_text = _day_count(bdec) if unit else bdec
-        prev_val = float(bdec)
+
+    def fmt(v: float | None) -> tuple[str | None, str, float | None]:
+        if v is None:
+            return None, "–", None
+        if is_build and 0 < v < 0.05:
+            return "<0.1 day", "&lt;0.1 <small>day</small>", 0.0
+        dec = _decimal(v)
+        text = _day_count(dec) if unit else dec
+        return text, re.sub(r" (days?)$", r" <small>\1</small>", text), float(dec)
+
+    now_text, now_html, now_val = fmt(value)
+    prev_text, _, prev_val = fmt(before)
     better = (
         now_val is not None
         and prev_val is not None
@@ -305,7 +302,12 @@ def _window_fig(t: dict, key: str, field: str, label: str, unit: str = "") -> st
         now_html,
         label,
         arrow=_arrow(
-            now_text, prev_text, better, t["windows"]["before"], now_val=now_val, before_val=prev_val
+            now_text or "–",
+            prev_text,
+            better,
+            t["windows"]["before"],
+            now_val=now_val,
+            before_val=prev_val,
         ),
     )
 
@@ -514,9 +516,11 @@ def _footnote(dm: bool, teams: list[dict] | None = None) -> str:
             first + "Planned = in the sprint and assigned to one of the team's engineers at the end of "
             "its first day; work that becomes theirs later counts as added. Scope is set by the "
             "customer's product owner. A sprint gets credit for the work items closed while on its "
-            "iteration, even after its end date. Cycle time = calendar days from first active to done, "
-            "inclusive; Ours vs rest of squad uses lifetime cycle time for both groups, while team ages, "
-            "P85 and signals start from our team's ownership episode. We show the median and the 85th "
+            "iteration, even after its end date. Cycle time = calendar days from our team's first owned "
+            "active or protected work to done, inclusive (used for team cycle time and P85); Ours vs rest "
+            "of squad uses lifetime cycle time from first active for both groups, while open ages and "
+            "operational signals start from our team's current contiguous ownership episode. We show the "
+            "median and the 85th "
             "percentile (P85), not averages, so figures can differ from Azure DevOps widgets. Ages and "
             f"the status rule use the team's P85 over its last {TREND} sprints. "
             "First-time pass = share of delivered work items never sent back from a test state "
@@ -543,7 +547,7 @@ def _footnote(dm: bool, teams: list[dict] | None = None) -> str:
             f"= no board change for {STALE_DAYS} working days; Not started = still Proposed after working "
             f"day {NOT_STARTED_DAY}. Carry-over = unfinished planned item still on a sprint at sprint end "
             f"(red when carried {CARRIED_FLAG}+ sprints and older than P85). No work = available, not onboarding, "
-            f"no open assignment; Too much WIP = over {WIP_FLAG} in progress; Nothing delivered = no delivery in "
+            f"no sprint participation; Too much WIP = over {WIP_FLAG} in progress; Nothing delivered = no delivery in "
             "the closed sprint. On track = open without a signal; Done = delivered in the running sprint. "
             "Board hygiene & handoff notices (grey, non-actionable) cover items without a building state, "
             "external or cross-team handoffs, shared items, Proposed stories with active child tasks, and "
@@ -580,9 +584,9 @@ def _footnote(dm: bool, teams: list[dict] | None = None) -> str:
             )
         if "build_time" in enabled:
             tb.append(
-                "Build time = calendar time from first active while ours to the first test handoff or "
-                "delivered close, minus waiting, hold and Blocked time; the median of measured items "
-                "delivered in the last 3 sprints."
+                "Build time = our team's active building time from first owned active work to the first "
+                "test handoff or delivered close, excluding waiting, hold, Blocked, external active, and "
+                "unassigned building gaps; the median of measured items delivered in the last 3 sprints."
             )
         if tb:
             lines.append(" ".join(tb))
@@ -910,7 +914,7 @@ def render_person(person: Person, rows: list[dict], generated: datetime) -> str:
             _tag(
                 "p",
                 "This page lists what the board recorded, not an assessment. Cycle "
-                "time = calendar days from first active to done, inclusive.",
+                "time = calendar days from our team's first owned work to done, inclusive.",
             )
             + _tag("p", "Per-person reporting may fall under local labour law and works-council rules."),
             "foot",
@@ -999,38 +1003,61 @@ def _load(args, client, out):
     return cfg, people, data, vac, today, teams
 
 
-def _observation_bounds(
-    data: dict, cfg, today: date, explicit_today: bool, out
-) -> tuple[int | None, int | None]:
+def _observation_bounds(data: dict, cfg, today: date, explicit_today: bool, out) -> tuple[int, int]:
     """Compute (obs_end, settle_bound) and emit cache monotonicity / rogue-future warnings."""
     tz = local_tz(cfg.timezone)
-    fetched_text = (data.get("fetched") or "").strip()
-    fetch_vis_bound: int | None = None
-    obs_end: int | None = None
-    settle_bound: int | None = None
-    if fetched_text:
-        trusted_fetched_us, fetch_vis_bound, obs_end = compute_observation_bounds(
-            fetched_text, today, tz, explicit_today
-        )
-        settle_bound = min(trusted_fetched_us, obs_end)
-    elif explicit_today:
-        obs_end = to_us(day_start(today, tz))
+    raw_fetched = data.get("fetched")
+    fetched_text = raw_fetched.strip() if isinstance(raw_fetched, str) else ""
+    if not fetched_text:
+        raise AdoError("cached board data is missing a 'fetched' timestamp", "run without --offline")
+    try:
+        # Legacy whole-second caches use +1_000_000 us for fetch_vis_bound so same-second revisions stay
+        # visible, while settle_bound = min(trusted_fetched_us, obs_end) prevents premature settlement.
+        bounds = compute_observation_bounds(fetched_text, today, tz, explicit_today)
+    except ValueError as err:
+        raise AdoError(
+            f"cached board data has an invalid 'fetched' timestamp: {raw_fetched!r}",
+            "run without --offline",
+        ) from err
     hist_map = histories(data, cfg.not_delivered_reasons)
     for item_id, h in sorted(hist_map.items()):
         for msg in h.monotonic_warnings:
             _warn(out, msg)
-        if fetch_vis_bound is not None and (rogue := h.rogue_future_count(fetch_vis_bound)):
+        if rogue := h.rogue_future_count(bounds.fetch_vis_bound):
             _warn(
                 out,
                 f"work item #{item_id} has {rogue} revision{'' if rogue == 1 else 's'} "
                 "after cached fetch time; excluded",
             )
-    return obs_end, settle_bound
+    return bounds.obs_end, bounds.settle_bound
 
 
 def _is_settled(sprint: dict, today: date, tz, settle_bound: int | None) -> bool:
     end = date.fromisoformat(sprint["end"])
     return end < today and (settle_bound is None or to_us(day_end(end, tz)) <= settle_bound)
+
+
+def _partition_settled(
+    sprints: list[dict],
+    team: str,
+    today: date,
+    tz,
+    settle_bound: int | None,
+    warnings_out: list[str] | None,
+) -> tuple[list[dict], bool]:
+    """Partition ended sprints into settled and unsettled in one pass; warn on unsettled."""
+    settled: list[dict] = []
+    unsettled: list[dict] = []
+    for s in sprints:
+        if date.fromisoformat(s["end"]) < today:
+            (settled if _is_settled(s, today, tz, settle_bound) else unsettled).append(s)
+    if unsettled and warnings_out is not None:
+        fallback = "using latest settled sprint" if settled else "no earlier settled sprint available"
+        warnings_out.append(
+            f"{team}: {unsettled[-1]['name']} ended after cached board data; "
+            f"{fallback} (fetch fresh board data after the sprint ends)"
+        )
+    return settled, bool(unsettled)
 
 
 def _ended(
@@ -1046,19 +1073,22 @@ def _ended(
 ) -> list[dict]:
     tz = local_tz(cfg.timezone)
     sprints = team_sprints(data, cfg, people, team, obs_end=obs_end, today=today, warnings_out=warnings_out)
-    ended = [s for s in sprints if date.fromisoformat(s["end"]) < today]
-    settled = [s for s in ended if _is_settled(s, today, tz, settle_bound)]
-    unsettled = [s for s in ended if s not in settled]
-    if unsettled and warnings_out is not None:
-        warnings_out.append(
-            f"{team}: {unsettled[-1]['name']} ended after cached board data; "
-            "using latest settled sprint (run without --offline to fetch fresh data)"
-        )
+    settled, _ = _partition_settled(sprints, team, today, tz, settle_bound, warnings_out)
     return settled
 
 
 def _no_sprint(data: dict, cfg, people: list[Person], team: str, obs_end: int | None = None) -> str:
     """Why a team has no ended sprint."""
+    if cfg_root := iteration_root_of(cfg, team):
+        it_map = {it["path"]: it for it in data.get("iterations") or () if it.get("path")}
+        if not any(
+            is_sprint(it) and matches_iteration_root(p, cfg_root, root_of_iteration(p, it_map))
+            for p, it in it_map.items()
+        ):
+            return (
+                f"No sprints matched: configured iteration_root '{cfg_root}' matched no sprints "
+                "in the board cache; check config.json."
+            )
     emails = {e.lower() for p in people if p.team.lower() == team.lower() for e in p.emails}
     hist_map = histories(data, cfg.not_delivered_reasons)
     if any(
@@ -1109,29 +1139,20 @@ def _pick(
             raise ValueError(f"no team has a sprint named '{wanted}'")
         if any(date.fromisoformat(s["end"]) >= today for s in matches):
             raise ValueError(f"sprint '{wanted}' has not ended before {today.isoformat()}")
-        if settle_bound is not None:
-            for s in matches:
-                if to_us(day_end(date.fromisoformat(s["end"]), tz)) > settle_bound:
-                    raise ValueError(
-                        f"cached board data ends before sprint {s['name']} finished; "
-                        "run without --offline to fetch fresh data"
-                    )
+        for s in matches:
+            if not _is_settled(s, today, tz, settle_bound):
+                raise AdoError(
+                    f"cached board data ends before sprint {s['name']} finished",
+                    "run without --offline after the sprint ends in the configured timezone",
+                )
         return wanted, {
             t: next((s for s in reversed(ss) if s["name"] == wanted), None) for t, ss in by_team.items()
         }
     picked: dict[str, dict | None] = {}
     had_unsettled = False
     for t, ss in by_team.items():
-        ended = [s for s in ss if date.fromisoformat(s["end"]) < today]
-        settled = [s for s in ended if _is_settled(s, today, tz, settle_bound)]
-        unsettled = [s for s in ended if s not in settled]
-        if unsettled:
-            had_unsettled = True
-            if warnings_out is not None:
-                warnings_out.append(
-                    f"{t}: {unsettled[-1]['name']} ended after cached board data; "
-                    "using latest settled sprint (run without --offline to fetch fresh data)"
-                )
+        settled, has_unsettled = _partition_settled(ss, t, today, tz, settle_bound, warnings_out)
+        had_unsettled = had_unsettled or has_unsettled
         picked[t] = settled[-1] if settled else None
     found = [s for s in picked.values() if s]
     if not found:
@@ -1151,29 +1172,30 @@ def run_report(args, client: Client | None, out, explicit_today: bool = False) -
     if not cfg.test_states and any("first_pass" in metrics_of(cfg, team) for team in team_names):
         _warn(out, "no test states in config.json; first-time pass counts reopens only")
     sprint_warnings: list[str] = []
-    by_team = {
-        t: team_sprints(data, cfg, people, t, obs_end=obs_end, today=today, warnings_out=sprint_warnings)
-        for t in team_names
-    }
-    name, picked = _pick(
-        data,
-        cfg,
-        people,
-        team_names,
-        today,
-        args.sprint,
-        obs_end=obs_end,
-        settle_bound=settle_bound,
-        warnings_out=sprint_warnings,
-        by_team=by_team,
-    )
-    for line in sprint_warnings:
-        _warn(out, line)
+    try:
+        by_team = {
+            t: team_sprints(data, cfg, people, t, obs_end=obs_end, today=today, warnings_out=sprint_warnings)
+            for t in team_names
+        }
+        name, picked = _pick(
+            data,
+            cfg,
+            people,
+            team_names,
+            today,
+            args.sprint,
+            obs_end=obs_end,
+            settle_bound=settle_bound,
+            warnings_out=sprint_warnings,
+            by_team=by_team,
+        )
+    finally:
+        for line in sprint_warnings:
+            _warn(out, line)
     tz = local_tz(cfg.timezone)
-    fetched_text = (data.get("fetched") or "").strip()
-    fetched = parse_ts(fetched_text).astimezone(tz).strftime("%Y-%m-%d %H:%M") if fetched_text else ""
+    fetched_dt = parse_ts(data["fetched"]).astimezone(tz)
     source_label = "cached board from" if args.offline else "fetched board at"
-    print(f"data: {source_label} {fetched}", file=out)
+    print(f"data: {source_label} {fetched_dt.strftime('%Y-%m-%d %H:%M')}", file=out)
     folder = os.path.join(args.dir, "reports", report_folder(name))
     os.makedirs(folder, exist_ok=True)
     notes_path = os.path.join(folder, "notes.md")
@@ -1250,7 +1272,7 @@ def run_report(args, client: Client | None, out, explicit_today: bool = False) -
     }:
         if not any(date.fromisoformat(s[1]) <= d <= date.fromisoformat(s[2]) for d in vac.days):
             _warn(out, f"the calendar does not cover {s[0]} ({s[1]} to {s[2]}); leave is not counted")
-    board = parse_ts(fetched_text).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z") if fetched_text else ""
+    board = fetched_dt.strftime("%Y-%m-%d %H:%M %Z")
     generated = datetime.now().astimezone()
     paths, pages = [], []
     for prefix, render in (("manager", render_manager), ("dm", render_dm)):

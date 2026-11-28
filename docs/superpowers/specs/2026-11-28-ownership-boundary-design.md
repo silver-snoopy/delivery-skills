@@ -252,7 +252,7 @@ All three clocks operate on the **exact same refined grid `G`** (so parent & chi
   - Optional per-team `"iteration_root"` in `config.json` (inferred during `init` via `root_of(path)` and confirmed by DM). If omitted, rank candidate normalized roots `root_of(path)` by **`(team_active_or_prot_us, owned_sprint_item_count)`** (requiring at least one coordinate `> 0`, where `team_active_or_prot_us` sums `dt` strictly on valid-sprint counted intervals `< obs_end` where **`ours_on_interval(h, lo)` AND `has_active_or_prot_work(h, lo)`** hold, and `owned_sprint_item_count` counts valid-sprint items with `ours_open` or `owned_delivered` at `t_eff < obs_end`)—so positive owned work strictly dominates (preventing unowned `In Review` touches or stray cross-squad work from widening the root), while `New`-only / `New -> Closed` teams still retain their calendar!
   - Emit a `warning:` if a configured `iteration_root` contains overlapping parallel sprints (`s1.start <= s2.end and s2.start <= s1.end` for distinct sprints).
   - If an iteration root exists: include all valid dated iterations whose `root_of(path) == team_root` (or matching configured `iteration_root`), whose `[start, end]` overlaps any team member's `[joined, left)` employment window, and whose `start <= today`. Closed-sprint selection further filters to `end < today and t1 <= settle_bound`.
-  - If a newly staffed team has neither configured `iteration_root` nor historical assignments: `team_sprints` returns `[]` and renders an explicit `"No sprint calendar configured or seen for this team"` message.
+  - If a team has no settled sprint available: `team_sprints` returns `[]` (or only unsettled sprints) and renders the corresponding missing-sprint message: `"No work assigned: ..."` (no roster member assigned in history), `"No ended sprint: ..."` (assigned items exist, none on an ended sprint), `"No settled sprint: ..."` (an ended sprint finished after cached board data), or `"No sprints matched: ..."` (for an explicit `iteration_root` matching no sprints).
   - Canonical sprint ordering: `(end, start, path)` used everywhere—including `is_onboarding` and `_with`—so "last N ended sprints" orders strictly by end date. Multi-sprint capacity windows deduplicate working calendar dates across any overlapping sprints.
   - `same_iteration_root(later, S)`: `root_of(later.path) == root_of(S.path)` (survives Year, Quarter, and SAFe PI rollovers cleanly!).
 - **Roster snapshot disclosure:** `team.csv` holds the current roster; editing team assignments in `team.csv` restates historical team reports.
@@ -271,13 +271,15 @@ All three clocks operate on the **exact same refined grid `G`** (so parent & chi
   3. **`participated_in_sprint(person, h, S, upper=t1)`**: `person_build_us` or `person_prot_us` > 0 on `[s0, upper)`, OR `contributed_delivery(person, h)` for `h in team.delivered` (with `ev.t_eff < upper`), OR `responsible_now(person, h, upper)`.
      - **Closed sprint `No work`:** fires iff member has `not onboarding`, `available > 0`, and zero items with `participated_in_sprint(person, h, S, t1)`.
      - **Running sprint `No work`** (only evaluated when `now > s0`): fires iff member has `not onboarding`, remaining `available > 0`, zero open items with `responsible_now(person, h, now)`, **AND** zero items with `participated_in_sprint(person, h, S_run, now)` (so finishing all sprint work on Thursday never triggers a false `RED: No work` on Friday!).
-  4. **CLI `worked on:` explicit disposition** (preventing contradictory executive highlights):
-     - `delivered`: `h in team.delivered` and NOT currently reopened-open at `t1` (`not (reopened_after_ev and ours_open(h, t1))`)
-     - `reopened (in progress)`: `h` was previously delivered (in `S` or an earlier sprint), reopened, and `ours_open(h, t1)` is `True`
-     - `in progress`: not delivered and `ours_open(h, t1)` is `True`
-     - `handed off`: not delivered, `not ours_open(h, t1)`, and `not is_cut`
-     - `cut`: `is_cut`
-     - Agents never propose `handed off` or `cut` items as `"In progress"` in `## Summary`.
+  4. **CLI `worked on:` explicit disposition** (seven dispositions, preventing contradictory executive highlights):
+     - `delivered`: delivered in this sprint while owned by our team (`h in team.delivered` and not currently reopened-open at `t1`).
+     - `reopened (in progress)`: delivered in this or an earlier sprint, then reopened before sprint end and still open (`ours_open(h, t1)` is `True`).
+     - `in progress`: owned by our team and open at sprint end (not delivered, `ours_open(h, t1)` is `True`).
+     - `handed off`: had our team's work, then ownership moved to another team or external actor (not delivered, `not ours_open(h, t1)`, not cut, not closed-ours).
+     - `cut`: removed / cancelled / closed as not delivered (`is_cut`).
+     - `reopened (closed)`: owned by our team and closed at sprint end, after being reopened before sprint end or initially delivered before this sprint.
+     - `delivered (other sprint)`: owned by our team and delivered on a different sprint's iteration.
+     - Agents exclude `handed off`, `cut`, `reopened (closed)`, and `delivered (other sprint)` items from current-sprint `## Summary` highlights.
 
 ---
 
@@ -410,7 +412,7 @@ All metrics are evaluated under the single exclusive observation bound `obs_end`
     1. `no_build_state`: delivered item owned by us with `our_build_us == 0`.
     2. `external_handoff_ours`: delivered item owned by us with `ext_build_us > 0` (`external` non-roster actor built on it).
     3. `external_handoff_away`: actual transfer event where our team lost ownership (or a `planned(S)` item closed non-ours) during `S` (`[s0, t1)` or `[t1, obs_end)` on `S.path`) to an `external` (non-roster) actor, with cumulative `our_build_us > 0` or `id in planned(S)` (not counted for us).
-    4. `roster_handoff`: same condition as `external_handoff_away` when the recipient is another **roster team** (`other_roster`, e.g., `BETA`) that won sole credit (explicitly names `BETA`, never says `"outside our roster"`!).
+    4. `roster_handoff`: same condition as `external_handoff_away` when the recipient is another **roster team** (`other_roster`, e.g., `BETA`) — explicitly naming `BETA` (never saying `"outside our roster"`!). Fires both when that team counts the item's level (`(counted for BETA)`, picking the first counted winner if multiple roster teams own it) and when the recipient team does not count the item's level (`(not counted for <TEAM>)`), and also notes handoffs to roster members with no team in `team.csv`.
     5. `shared_roster`: item actually credited (delivered or open) to **2+ roster teams**, detected from credited `(team, item_id, sprint_path)` facts (NOT raw `count` string equality!). When present on a multi-team `manager_` report, the footnote states that team totals should not be summed across teams without deduplicating shared IDs.
     6. `proposed_with_active_kids`: Story-counting team where an open `Proposed` Story on `S.path` has at least one open active child task assigned to `ours`.
     7. `reopened`: existing grey reopened notice.
@@ -483,7 +485,7 @@ For fixed `config.json`, `team.csv`, `vacations.xlsx`, `cache/revisions.json`, a
 
 ### Known open limitation (documented honestly)
 
-- **Adversarial double-abuse:** If an external engineer sits in `Active` for 100 days, our engineer rescues it in `Active` for 10 days, AND the external engineer grabs it back in `Active` for 1 hour to close it, the external engineer is both `last_builder` and has more attributed build wall-clock time (`100d + 1h > 10d`), so it is not counted in `manager_`—**but** `external_handoff_away` immediately surfaces a non-actionable notice on `dm_` showing our engineer's 10d of build work so the DM can challenge it directly.
+- **Adversarial double-abuse:** If an external engineer sits in `Active` for 100 days, our engineer rescues it in `Active` for 10 days, AND the external engineer grabs it back in `Active` for 1 hour to close it, the external engineer is both `last_builder` and has more attributed build wall-clock time (`100d + 1h > 10d`), so it is not counted in `manager_`—**but** `external_handoff_away` immediately surfaces a non-actionable notice on `dm_` naming the handed-off item and our team's build time (e.g., `10.0 days`, without an engineer name) so the DM can challenge it directly.
 
 ---
 

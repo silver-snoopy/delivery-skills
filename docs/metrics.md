@@ -197,7 +197,7 @@ All metrics below are evaluated under the single exclusive observation bound `ob
   - **Formatting & arrows:**
     - `None` -> `–`.
     - `0 < v < 0.05` days -> **`<0.1 day`** on the tile (`<0.1` in the trend table); never `0 days` or `-0.0`.
-    - `v >= 0.05` days -> 1-decimal days (`X.Y days`).
+    - `v >= 0.05` days -> `1 day` (singular, no `.0`) when rounded to `1.0`, otherwise 1-decimal days (`X.Y days`).
     - Delta arrows compare explicit numeric display buckets (`0.0` for `<0.1`, `round(v, 1)` otherwise); lower is green, higher is red.
   - **Coverage label:** When measured count `m < total_delivered` (`n`) in `now_window`, the tile subtitle shows `(last 3 sprints, m of n measured)`.
 - **Outcome:** `X.Y days`, `<0.1 day`, or `–` on Manager tile 4 (`build time, median`) and trend row `Build time median (days)`.
@@ -264,7 +264,7 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 - **Input:** Delivered items for `"Our engineers"` and non-ours counted items closed on `S.path` under team members' main area paths.
 - **Rules:**
   - Uses a **common lifetime clock** (`lifetime_cycle_days` from item's first active state to `ev.t_eff`, and `lifetime_waiting_share`) for **BOTH** `"Our engineers"` and `"Rest of squad"` rows so the comparison is apples-to-apples and never clashes with the ownership-scoped `team's P85`.
-  - Members' main areas use **time-weighted area** strictly over open Building and Protected intervals `< t1` (excluding `Closed`, `Unprotected Proposed`, and no-op revisions).
+  - Members' main areas use **time-weighted area** strictly over open Building and Protected intervals `< t1` (excluding `Closed` and `Unprotected Proposed`; time-weighting makes weights invariant to no-op revisions).
   - `rest` reads delivery area and count eligibility from `ev.row` / `is_counted_at_event(h, ev)`.
 - **Outcome:** Comparison table under `Last sprint` with columns explicitly labeled **`Lifetime cycle median`** and **`Lifetime P85`** (plus `Work items delivered` and `Waiting share`). Omitted when no rest-of-squad items exist.
 
@@ -294,10 +294,10 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 | `no_build_state` | Delivered item owned by us had `our_build_us == 0` (e.g., `New -> In Review -> Closed` or `New -> Closed`). |
 | `external_handoff_ours` | Delivered item owned by us also had `ext_build_us > 0` (an external actor built on it). |
 | `external_handoff_away` | Our team lost ownership (or a planned item closed non-ours) during `S` to an `external` actor, with `our_build_us > 0` or `id in planned(S)`. |
-| `roster_handoff` | Same as `external_handoff_away`, when another roster team (`other_roster`, named explicitly) won sole credit. |
-| `shared_roster` | Item credited (delivered or open) to 2+ roster teams. Also triggers the cross-team deduplication footnote on `manager_`. |
+| `roster_handoff` | Same as `external_handoff_away`, when handed over to another roster team (`other_roster`, named explicitly): reports `(counted for <OTHER>)` when that team counts the item's level (picking the first counted winner if multiple roster teams own it), `(not counted for <TEAM>)` when the recipient team does not count the item's level, and also notes handoffs to roster members with no team in `team.csv`. |
+| `shared_roster` | Item credited (delivered or open) to 2+ roster teams. *(Separately, the cross-team deduplication footnote on `manager_` is driven by `shared_roster_ids()` across reported teams' closed-sprint `delivered`, `added`, and `carry` sets, independent of `dm_` notices.)* |
 | `proposed_with_active_kids` | Story-counting team has an open `Proposed` Story on `S.path` with at least one open active child task assigned to `ours`. |
-| `reopened` | Delivered item was later reopened. |
+| `reopened` | Any closed → non-closed transition (including `Proposed`) within `[s0, t1)`. |
 
 - **Outcome:** Dedicated `Board hygiene & handoff notices` panel on `dm_`.
 
@@ -307,13 +307,15 @@ All metrics below are evaluated under the single exclusive observation bound `ob
   1. **`contributed_delivery(person, h)`** (for `h in team.delivered`): matches the winning branch of `owned_delivered` — Branch 1 (`person_build_us > 0`), Branch 2 (`our_build_us == 0` and `person_prot_us > 0`), or Branch 3 (closing fallback assignee set). Drives `Nothing delivered` and `bin/ledger person`. *(Per-person participation counts are not summed to equal team deliveries.)*
   2. **`responsible_now(person, h, boundary_ts)`** (for `ours_open` items): current team assignee on open building/open children or parent in unprotected states, or last internal builder (falling back to current/last internal protected assignee) in protected states; falls back to `"Unassigned"` if none. Drives `owner()`, `oldest`, and running `No work`.
   3. **`participated_in_sprint(person, h, S, upper)`**: positive `person_build_us` or `person_prot_us` in `[s0, upper)`, OR `contributed_delivery`, OR `responsible_now`. Closed `No work` requires zero participation; running `No work` (only when `now > s0`) requires zero open `responsible_now` **and** zero participation so far — so finishing all sprint work on Thursday never fires a false `RED: No work` on Friday.
-- **CLI `worked on:` explicit dispositions:** Each `TEAM worked on: #ID TITLE (<disposition>)` line uses one of five exact dispositions:
-  - `delivered` — delivered in `S` and not currently reopened-open at `t1`.
-  - `reopened (in progress)` — previously delivered (in `S` or an earlier sprint), reopened, and `ours_open(h, t1)`.
-  - `in progress` — not delivered and `ours_open(h, t1)`.
-  - `handed off` — not delivered, not `ours_open(h, t1)`, and not cut.
-  - `cut` — closed as cut / Removed.
-  *(Agents must never propose `handed off` or `cut` items as `"In progress"` highlights in `## Summary`.)*
+- **CLI `worked on:` explicit dispositions:** Each `TEAM worked on: #ID TITLE (<disposition>)` line uses one of seven exact dispositions:
+  - `delivered` — delivered in this sprint while owned by our team (and not reopened-open at `t1`).
+  - `reopened (in progress)` — delivered in this or an earlier sprint, reopened before sprint end, and still open and ours at `t1`.
+  - `in progress` — owned by our team and open at sprint end (not delivered).
+  - `handed off` — had our team's work, then ownership moved to another team or external actor.
+  - `cut` — removed / cancelled / closed as not delivered.
+  - `reopened (closed)` — owned by our team and closed at sprint end, after being reopened before sprint end or initially delivered before this sprint.
+  - `delivered (other sprint)` — owned by our team and delivered on a different sprint's iteration.
+  *(Agents must exclude `handed off`, `cut`, `reopened (closed)`, and `delivered (other sprint)` items from current-sprint `## Summary` highlights.)*
 - **Outcome:** Private `people/person_NAME_DATE.html` (DM only) and unambiguous CLI prompts for `notes.md`.
 
 ---
@@ -345,4 +347,4 @@ Assume `ALFA = {Maya}`, external engineer `ext@c`, customer QA `qa@c`, `waiting_
 | **5. `In Review` blame-dump exclusion** | (a) `ext@c` `Active` 5d -> `In Review` 56d -> Maya `In Review` 1d -> `Closed`; or (b) unassigned/ext `In Review` 60d (0 build) -> Maya `In Review` 1d -> `Closed` | **Not ours** (`our_build = 0`, or `1d < 60d` protected) | Excluded | Excluded | Excluded | None |
 | **6. Sloppy hygiene (`New -> In Review -> Closed`)** | Maya `New` Nov 2 -> `In Review` Nov 3 (5d) -> `Closed` Nov 8 | **Ours** (`5d >= 0` protected); `Planned` -> `Delivered (Planned)` | **`None`** (unmeasured; excluded from median, `(m of n measured)` shown) | `6d` cal, `0% build · 100% wait (In Review)` | Pass (if tracked) | `no_build_state` |
 
-> **Known limitation (adversarial double-abuse):** If an external engineer sits in `Active` for 100 days, our engineer rescues it in `Active` for 10 days, and the external engineer grabs it back in `Active` for 1 hour to close it, the external engineer is both `last_builder` and holds more total build wall-clock time (`100d + 1h > 10d`), so the item is excluded from `manager_`. However, `external_handoff_away` immediately surfaces a notice on `dm_` showing our engineer's 10 days of build work so the DM can address it directly.
+> **Known limitation (adversarial double-abuse):** If an external engineer sits in `Active` for 100 days, our engineer rescues it in `Active` for 10 days, and the external engineer grabs it back in `Active` for 1 hour to close it, the external engineer is both `last_builder` and holds more total build wall-clock time (`100d + 1h > 10d`), so the item is excluded from `manager_`. However, `external_handoff_away` immediately surfaces a notice on `dm_` naming the handed-off item and our team's build time (e.g., `10.0 days`, without an engineer name) so the DM can address it directly.

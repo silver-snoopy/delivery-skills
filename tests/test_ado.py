@@ -254,8 +254,70 @@ class AdoTest(unittest.TestCase):
     def test_query_ids_without_history_are_a_warning(self):
         warnings = []
         fetch(self.client(Fake(wiql_ids=(1, 2, 7, 8))), "Proj", [], date(2026, 11, 13), warn=warnings.append)
-        self.assertEqual(len(warnings), 1)
+        self.assertEqual(len(warnings), 2)
         self.assertIn("2 work items from the query returned no history", warnings[0])
+        self.assertIn("1 expanded child or assigned work items returned no history", warnings[1])
+
+    def test_unreadable_bug_parent_and_expanded_child_emit_warnings(self):
+        for status_code in (403, 404):
+            with self.subTest(http_status=status_code):
+                bug_rev = rev(20, 1, parent=40)
+                bug_rev["fields"]["System.WorkItemType"] = "Bug"
+                revisions = [rev(10, 1), bug_rev]
+
+                def fake_http(method, url, body, _code=status_code, _revs=revisions):
+                    u = unquote(url)
+                    m = re.search(r"/workitems/(\d+)/revisions", u)
+                    if m:
+                        wid = int(m.group(1))
+                        if wid in (31, 40):
+                            raise AdoError(f"HTTP {_code}", code=_code)
+                        return {"value": [r for r in _revs if r["id"] == wid]}
+                    if "/_apis/wit/wiql" in u:
+                        q = (body or {}).get("query", "")
+                        if "[System.Parent] IN" in q:
+                            return {"workItems": [{"id": 31}]}
+                        if "EVER" in q:
+                            return {"workItems": [{"id": 20}]}
+                        return {"workItems": [{"id": 10}]}
+                    if "processconfiguration" in u:
+                        return {
+                            "requirementBacklog": {"workItemTypes": [{"name": "User Story"}]},
+                            "taskBacklog": {"workItemTypes": [{"name": "Task"}]},
+                        }
+                    if "/states" in u:
+                        return {"value": [{"name": "Active", "category": "InProgress"}]}
+                    if "classificationnodes/Iterations" in u:
+                        return NODES
+                    if "workitemsbatch" in u:
+                        return {"value": []}
+                    raise AssertionError(u)
+
+                warnings = []
+                data = fetch(
+                    self.client(fake_http),
+                    "Proj\\Claims",
+                    ["maya.r@vendor.example"],
+                    date(2026, 11, 13),
+                    warn=warnings.append,
+                )
+                self.assertEqual(sorted({r["id"] for r in data["revisions"]}), [10, 20])
+                self.assertTrue(
+                    any(
+                        "parent work items of unlisted Bugs returned no history" in w
+                        and "Bug counting level may default to stories" in w
+                        and "#40" in w
+                        for w in warnings
+                    ),
+                    warnings,
+                )
+                self.assertTrue(
+                    any(
+                        "expanded child or assigned work items returned no history" in w and "#31" in w
+                        for w in warnings
+                    ),
+                    warnings,
+                )
 
     def test_unassigned_row(self):
         http = Fake(revisions=[rev(1, 1, assigned=None)])
@@ -381,7 +443,11 @@ class AdoTest(unittest.TestCase):
         )
         self.assertEqual(
             warnings,
-            ["1 saved work items returned no history and were dropped (deleted or no longer readable): #5"],
+            [
+                "1 saved work items returned no history and were dropped (deleted or no longer readable): #5",
+                "1 expanded child or assigned work items returned no history "
+                "(possible area-path permission gaps): #3",
+            ],
         )
         self.assertNotIn("Proj\\Old\\S30", [i["path"] for i in merged["iterations"]])
         self.assertNotIn("requested", merged)

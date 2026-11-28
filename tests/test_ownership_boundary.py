@@ -11,11 +11,20 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from ledger import cli
-from ledger.ado import CACHE_FILE, Client, fetch
-from ledger.config import Config, Notes, Person, parse_notes, reconcile_notes, save_config, write_team
-from ledger.metrics import _Team, shared_roster_ids, team_actions, team_sprint, team_sprints
-from ledger.render import _no_sprint, _observation_bounds, render_dm, render_manager
-from ledger.replay import day_end, day_start, local_tz, to_us
+from ledger.ado import CACHE_FILE, AdoError, Client, fetch
+from ledger.config import (
+    _KIND_LABELS,
+    Config,
+    Notes,
+    Person,
+    parse_notes,
+    reconcile_notes,
+    save_config,
+    write_team,
+)
+from ledger.metrics import _BADGES, _Team, shared_roster_ids, team_actions, team_sprint, team_sprints
+from ledger.render import _NOTICE_BADGES, _no_sprint, _observation_bounds, render_dm, render_manager
+from ledger.replay import History, day_end, day_start, from_us, local_tz, to_us
 from tests.fixture import Board
 from tests.test_xlsx import build_workbook, calendar_rows
 
@@ -836,13 +845,16 @@ class MetamorphicRegressionTests(unittest.TestCase):
         r1, t1 = run_s29(build(False))
         r2, t2 = run_s29(build(True))
         _, _, t1_end = t1.instants(build(False).sprints[0])
+        cross_1 = to_us(datetime(2026, 11, 4, 8, 59, 59, 999999, tzinfo=UTC))
+        unass_2 = to_us(datetime(2026, 11, 3, 9, 0, tzinfo=UTC))
         for item_id in (1, 2):
             g1, g2 = t1.grid(t1.hist[item_id]), t2.grid(t2.hist[item_id])
             for probe in (
+                to_us(datetime(2026, 11, 3, 8, 59, 59, 999999, tzinfo=UTC)),
                 to_us(datetime(2026, 11, 3, 9, 0, tzinfo=UTC)),
                 to_us(datetime(2026, 11, 3, 9, 0, 0, 1, tzinfo=UTC)),
                 to_us(datetime(2026, 11, 4, 8, 59, 59, 999998, tzinfo=UTC)),
-                to_us(datetime(2026, 11, 4, 8, 59, 59, 999999, tzinfo=UTC)),
+                cross_1,
                 to_us(datetime(2026, 11, 4, 9, 0, tzinfo=UTC)),
                 t1_end - 1,
             ):
@@ -855,6 +867,19 @@ class MetamorphicRegressionTests(unittest.TestCase):
                 t1.open_age(t1.hist[item_id], t1_end, date(2026, 11, 13)),
                 t2.open_age(t2.hist[item_id], t1_end, date(2026, 11, 13)),
             )
+        # Ground-truth crossing assertions on BOTH coarse and refined grids.
+        for t_obj in (t1, t2):
+            g_item1 = t_obj.grid(t_obj.hist[1])
+            self.assertFalse(g_item1.ours_at_tick(cross_1 - 1))
+            self.assertTrue(g_item1.ours_at_tick(cross_1))
+            self.assertTrue(t_obj.ours_open(t_obj.hist[1], t1_end))
+            self.assertEqual(t_obj.episode_start(t_obj.hist[1], t1_end), (cross_1, cross_1))
+
+            g_item2 = t_obj.grid(t_obj.hist[2])
+            self.assertTrue(g_item2.ours_at_tick(unass_2 - 1))
+            self.assertFalse(g_item2.ours_at_tick(unass_2))
+            self.assertFalse(t_obj.ours_open(t_obj.hist[2], t1_end))
+            self.assertIsNone(t_obj.episode_start(t_obj.hist[2], t1_end))
         self.assertEqual(r1["planned"], r2["planned"])
         self.assertEqual([c["id"] for c in r1["carry"]], [c["id"] for c in r2["carry"]])
 
@@ -1084,16 +1109,55 @@ class MathematicalInvariantsTests(unittest.TestCase):
                         t.flow_parts(h),
                     )
                     mut_data = json.loads(json.dumps(data))
+                    child_ids = sorted(t.children.get(item_id, ()))
+                    all_times = [
+                        *h.times_us,
+                        *(ts for cid in child_ids if cid in t.hist for ts in t.hist[cid].times_us),
+                    ]
+                    post_parent_us = max(all_times) + 3_600_000_000  # +1h after latest parent/child rev
+                    post_child_us = post_parent_us + 3_600_000_000  # +2h after latest parent/child rev
+                    self.assertLess(post_child_us, obs)
                     extra_parent = dict(ev[2])
                     extra_parent.update(
                         rev=max(r["rev"] for r in mut_data["revisions"] if r["id"] == item_id) + 1,
-                        changed=(datetime(2026, 11, 27, 12, 0, tzinfo=UTC)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        changed=from_us(post_parent_us).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         state="Active",
                         category="InProgress",
                         assigned=EXT,
                         type="Task",
                     )
                     mut_data["revisions"].append(extra_parent)
+                    if child_ids:
+                        cid = child_ids[0]
+                        last_child = [r for r in mut_data["revisions"] if r["id"] == cid][-1]
+                        extra_child = dict(last_child)
+                        extra_child.update(
+                            rev=last_child["rev"] + 1,
+                            changed=from_us(post_child_us).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            state="Active",
+                            category="InProgress",
+                            assigned=EXT,
+                            parent=item_id,
+                        )
+                        mut_data["revisions"].append(extra_child)
+                    new_child_id = max(r["id"] for r in mut_data["revisions"]) + 1
+                    mut_data["revisions"].append(
+                        {
+                            "id": new_child_id,
+                            "rev": 1,
+                            "changed": from_us(post_child_us).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "type": "Task",
+                            "state": "Active",
+                            "category": "InProgress",
+                            "reason": "",
+                            "iteration": sprint["path"],
+                            "area": ev[2]["area"],
+                            "assigned": EXT,
+                            "parent": item_id,
+                            "title": f"Post-close child {new_child_id}",
+                            "tags": [],
+                        }
+                    )
                     t_mut = _Team(mut_data, cfg, PEOPLE, team_name, obs_end=obs)
                     hm = t_mut.hist[item_id]
                     self.assertEqual(
@@ -1381,8 +1445,8 @@ class CodeReviewRegressionTests(unittest.TestCase):
         self.assertEqual(maya["items"], [1])
         self.assertEqual(maya["delivered"], [1])
         self.assertFalse(
-            any("no_work" in a["kinds"] for a in res["attention"]),
-            f"unexpected no_work alert: {res['attention']}",
+            any(a["kind"] == "none" for a in res["attention"]),
+            f"unexpected no-work alert: {res['attention']}",
         )
 
     def test_open_child_task_handoff_no_spurious_notice_and_last_flip_wins(self):
@@ -1436,9 +1500,9 @@ class CodeReviewRegressionTests(unittest.TestCase):
 
         data_no_fetched = dict(data, fetched="")
         buf = io.StringIO()
-        obs_end, settle_bound = _observation_bounds(data_no_fetched, cfg, date(2026, 11, 14), True, buf)
-        self.assertEqual(obs_end, to_us(day_start(date(2026, 11, 14), local_tz("UTC"))))
-        self.assertIsNone(settle_bound)
+        with self.assertRaises(AdoError) as ctx:
+            _observation_bounds(data_no_fetched, cfg, date(2026, 11, 14), True, buf)
+        self.assertEqual(ctx.exception.next_step, "run without --offline")
 
     def test_shared_roster_added_roster_handoff_uncounted_and_worked_disposition(self):
         # 1. shared_roster_ids includes shared open added items.
@@ -1485,6 +1549,567 @@ class CodeReviewRegressionTests(unittest.TestCase):
         by_id = {w["id"]: w["disposition"] for w in res["worked_items"]}
         self.assertEqual(by_id[2], "reopened (closed)")
         self.assertEqual(by_id[3], "delivered (other sprint)")
+
+    def test_reopen_floor_and_ownership_episode_clamping_on_open_signals(self):
+        # Part 1: _reopen_floor clamps open_age, waiting, stale, and hold_since to the LATEST reopen.
+        b = (
+            Board("UTC")
+            .sprint("S28", "2026-10-19", "2026-10-30", path="Proj\\S28")
+            .sprint("S29", "2026-11-02", "2026-11-13", path=S29_PATH)
+        )
+        # Item 1: closed in S28, reopened mid-S29 into In Review (waiting).
+        (
+            b.item(1)
+            .at("2026-10-19 09:00", iteration="Proj\\S28", assigned=MAYA, state="Active")
+            .at("2026-10-23 09:00", state="Closed")
+            .at("2026-11-11 09:00", iteration=S29_PATH, state="In Review")
+        )
+        # Item 2: closed -> reopened -> closed -> reopened into Active (stale check).
+        (
+            b.item(2)
+            .at("2026-10-19 09:00", iteration="Proj\\S28", assigned=MAYA, state="Active")
+            .at("2026-10-21 09:00", state="Closed")
+            .at("2026-11-02 09:00", iteration=S29_PATH, state="Active")
+            .at("2026-11-04 09:00", state="Closed")
+            .at("2026-11-11 09:00", state="Active")
+        )
+        # Item 3: closed -> reopened -> closed -> reopened into On Hold.
+        (
+            b.item(3)
+            .at("2026-10-19 09:00", iteration="Proj\\S28", assigned=MAYA, state="Active")
+            .at("2026-10-21 09:00", state="Closed")
+            .at("2026-11-02 09:00", iteration=S29_PATH, state="On Hold", category="InProgress")
+            .at("2026-11-04 09:00", state="Closed")
+            .at("2026-11-11 09:00", state="On Hold", category="InProgress")
+        )
+        res, t = run_s29(b)
+        _, _, t1 = t.instants(b.sprints[1])
+        end = date(2026, 11, 13)
+        self.assertEqual(t.open_age(t.hist[1], t1, end), 3)
+        self.assertEqual(t.since(t.hist[1], t1, waiting=True), date(2026, 11, 11))
+        self.assertEqual(t.open_age(t.hist[2], t1, end), 3)
+        self.assertEqual(t.since(t.hist[2], t1, waiting=False), date(2026, 11, 11))
+        self.assertEqual(t.open_age(t.hist[3], t1, end), 3)
+        self.assertEqual(t.hold_since(t.hist[3], t1), date(2026, 11, 11))
+        self.assertFalse(any(a["kind"] in ("waiting", "stale") for a in res["attention"]))
+
+        # Part 2: EXT holds In Review / On Hold / stale Active for 10+ working days before takeover 1d before end.
+        b2 = spec_board()
+        # Item 11: EXT In Review 11d (Oct 21..Nov 1), then MAYA In Review -> crosses Nov 12 08:59:59.999999Z.
+        (
+            b2.item(11)
+            .at("2026-10-21 09:00", iteration=S29_PATH, assigned=EXT, state="In Review")
+            .at("2026-11-01 09:00", assigned=MAYA)
+        )
+        # Item 12: EXT On Hold 11d (Oct 21..Nov 1), then MAYA On Hold -> crosses Nov 12 08:59:59.999999Z.
+        (
+            b2.item(12)
+            .at("2026-10-21 09:00", iteration=S29_PATH, assigned=EXT, state="On Hold", category="InProgress")
+            .at("2026-11-01 09:00", assigned=MAYA)
+        )
+        # Item 13: EXT Active 17 working days (Oct 21..Nov 12), then MAYA takes over Active on Nov 12.
+        (
+            b2.item(13)
+            .at("2026-10-21 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+            .at("2026-11-12 09:00", assigned=MAYA)
+        )
+        res2, t2 = run_s29(b2)
+        _, _, t2_end = t2.instants(b2.sprints[0])
+        for iid in (11, 12, 13):
+            self.assertTrue(t2.ours_open(t2.hist[iid], t2_end), f"item #{iid}")
+            self.assertEqual(t2.open_age(t2.hist[iid], t2_end, end), 2, f"item #{iid}")
+        self.assertEqual(t2.since(t2.hist[11], t2_end, waiting=True), date(2026, 11, 12))
+        self.assertEqual(t2.hold_since(t2.hist[12], t2_end), date(2026, 11, 12))
+        self.assertEqual(t2.since(t2.hist[13], t2_end, waiting=False), date(2026, 11, 12))
+        self.assertFalse(any(a["kind"] in ("waiting", "stale") for a in res2["attention"]), res2["attention"])
+        # Running-sprint check on Nov 14 (yesterday = Nov 13): no Waiting (>3d), Stuck (>10d), or No movement (>=5d).
+        act = team_actions(
+            b2.cache(),
+            spec_config(),
+            PEOPLE,
+            "ALFA",
+            None,
+            b2.sprints[0],
+            date(2026, 11, 14),
+            {},
+            obs_end=t2_end,
+        )
+        by_row = {r["id"]: r for r in act["rows"] if r["id"] in (11, 12, 13)}
+        self.assertNotIn("waiting", by_row[11]["kinds"])
+        self.assertNotEqual(by_row[11]["badge"], "Stuck")
+        self.assertEqual(by_row[12]["badge"], "On Hold")
+        self.assertIn("1 working day", by_row[12]["problem"])
+        self.assertNotIn("stale", by_row[13]["kinds"])
+
+    def test_observation_bounds_precision_rogue_future_and_non_utc_today(self):
+        cfg_utc = spec_config()
+
+        def make_rev(wid: int, changed: str) -> dict:
+            return {
+                "id": wid,
+                "rev": 1,
+                "changed": changed,
+                "type": "User Story",
+                "state": "Active",
+                "category": "InProgress",
+                "reason": "",
+                "iteration": S29_PATH,
+                "area": "Proj\\Claims",
+                "assigned": MAYA,
+                "parent": None,
+                "title": f"Item {wid}",
+                "tags": [],
+            }
+
+        # has_frac=False: .999999Z visible & no warning; +1.000000s excluded & warned as rogue future.
+        data_whole = {
+            "fetched": "2026-11-20T12:00:00Z",
+            "levels": {"stories": ["User Story"], "tasks": ["Task"]},
+            "iterations": [{"path": S29_PATH, "name": "S29", "start": "2026-11-02", "end": "2026-11-13"}],
+            "revisions": [
+                make_rev(1, "2026-11-20T12:00:00.999999Z"),
+                make_rev(2, "2026-11-20T12:00:01.000000Z"),
+            ],
+            "parents": {},
+        }
+        buf = io.StringIO()
+        obs_w, _ = _observation_bounds(data_whole, cfg_utc, date(2026, 11, 21), False, buf)
+        self.assertNotIn("#1", buf.getvalue())
+        self.assertIn("work item #2 has 1 revision after cached fetch time; excluded", buf.getvalue())
+        t_w = _Team(data_whole, cfg_utc, PEOPLE, "ALFA", obs_end=obs_w)
+        self.assertEqual(len(t_w.hist[1].visible_events(obs_w)), 1)
+        self.assertEqual(len(t_w.hist[2].visible_events(obs_w)), 0)
+
+        # has_frac=True: .123456Z visible & no warning; .123457Z excluded & warned as rogue future.
+        data_frac = dict(
+            data_whole,
+            fetched="2026-11-20T12:00:00.123456Z",
+            revisions=[
+                make_rev(1, "2026-11-20T12:00:00.123456Z"),
+                make_rev(2, "2026-11-20T12:00:00.123457Z"),
+            ],
+        )
+        buf2 = io.StringIO()
+        obs_f, _ = _observation_bounds(data_frac, cfg_utc, date(2026, 11, 21), False, buf2)
+        self.assertNotIn("#1", buf2.getvalue())
+        self.assertIn("work item #2 has 1 revision after cached fetch time; excluded", buf2.getvalue())
+        t_f = _Team(data_frac, cfg_utc, PEOPLE, "ALFA", obs_end=obs_f)
+        self.assertEqual(len(t_f.hist[1].visible_events(obs_f)), 1)
+        self.assertEqual(len(t_f.hist[2].visible_events(obs_f)), 0)
+
+        # Europe/Zurich explicit_today=False vs True when day_start(today, tz) < vis.
+        cfg_zh = spec_config()
+        cfg_zh.timezone = "Europe/Zurich"
+        data_zh = dict(
+            data_whole,
+            fetched="2026-11-20T10:00:00.000000Z",
+            revisions=[make_rev(1, "2026-11-20T08:00:00Z")],
+        )
+        obs_imp, _ = _observation_bounds(data_zh, cfg_zh, date(2026, 11, 20), False, io.StringIO())
+        obs_exp, _ = _observation_bounds(data_zh, cfg_zh, date(2026, 11, 20), True, io.StringIO())
+        self.assertEqual(obs_imp, to_us(datetime(2026, 11, 20, 10, 0, 0, 1, tzinfo=UTC)))
+        self.assertEqual(obs_exp, to_us(day_start(date(2026, 11, 20), local_tz("Europe/Zurich"))))
+        self.assertEqual(
+            len(_Team(data_zh, cfg_zh, PEOPLE, "ALFA", obs_end=obs_imp).hist[1].visible_events(obs_imp)), 1
+        )
+        self.assertEqual(
+            len(_Team(data_zh, cfg_zh, PEOPLE, "ALFA", obs_end=obs_exp).hist[1].visible_events(obs_exp)), 0
+        )
+
+    def test_protected_state_surplus_crossing_split_and_zero_surplus_boundary(self):
+        day_us = 86_400_000_000
+        lo = to_us(datetime(2026, 11, 3, 9, 0, tzinfo=UTC))
+        for second_actor in (EXT, None):
+            with self.subTest(second_actor=second_actor):
+
+                def make(extra_split: bool, _actor=second_actor) -> Board:
+                    b = spec_board()
+                    it = (
+                        b.item(1, title="Initial")
+                        .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="In Review")
+                        .at("2026-11-03 09:00", assigned=_actor)
+                    )
+                    if extra_split:
+                        row = dict(it.rows[-1])
+                        row.update(rev=3, changed="2026-11-03T15:00:00Z", title="Tweak")
+                        it.rows.append(row)
+                    it.at("2026-11-05 09:00", state="Closed")
+                    return b
+
+                _, t1 = run_s29(make(False))
+                _, t2 = run_s29(make(True))
+                g1, g2 = t1.grid(t1.hist[1]), t2.grid(t2.hist[1])
+                cross = lo + day_us
+                self.assertTrue(g1.ours_at_tick(cross - 1))
+                self.assertFalse(g1.ours_at_tick(cross))
+                for probe in (lo, lo + 1, cross - 1, cross, cross + 1, lo + 2 * day_us - 1):
+                    self.assertEqual(g1.ours_at_tick(probe), g2.ours_at_tick(probe), f"u={probe}")
+
+        # Boundary case surplus == 0: exact tie before external/unassigned protected interval starts -> False at lo.
+        for first_other, second_other in ((EXT, None), (None, EXT)):
+            with self.subTest(tie_pair=(first_other, second_other)):
+                b = spec_board()
+                (
+                    b.item(1)
+                    .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="In Review")
+                    .at("2026-11-03 09:00", assigned=first_other)
+                    .at("2026-11-04 09:00", assigned=second_other)
+                )
+                _, t_tie = run_s29(b)
+                g_tie = t_tie.grid(t_tie.hist[1])
+                lo_tie = to_us(datetime(2026, 11, 4, 9, 0, tzinfo=UTC))
+                self.assertTrue(g_tie.ours_at_tick(lo_tie - 1))
+                self.assertFalse(g_tie.ours_at_tick(lo_tie))
+
+    def test_html_render_notices_ours_lifetime_partial_build_and_other_unplanned_origins(self):
+        # 1. render_dm: all _NOTICE_BADGES kinds, HTML escaping, and omission when empty.
+        b_empty = spec_board()
+        b_empty.item(1).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active").at(
+            "2026-11-05 09:00", state="Closed"
+        )
+        res_clean, _ = run_s29(b_empty)
+        gen = datetime(2026, 11, 14, 9, 0, tzinfo=UTC)
+        dm_clean = render_dm("S29", [res_clean], gen)
+        self.assertNotIn("Board hygiene &amp; handoff notices", dm_clean)
+
+        all_notices = [
+            {
+                "kind": kind,
+                "id": idx,
+                "sprint": "S29 <alpha>",
+                "sprint_path": S29_PATH,
+                "person": "Maya Brook",
+                "text": f'#{idx} detail <script>&"quote" ({kind})',
+            }
+            for idx, kind in enumerate(_NOTICE_BADGES, start=1)
+        ]
+        dm_notices = render_dm("S29", [dict(res_clean, notices=all_notices)], gen)
+        self.assertIn(
+            f"<details><summary>Board hygiene &amp; handoff notices ({len(all_notices)})</summary>",
+            dm_notices,
+        )
+        for kind, label in _NOTICE_BADGES.items():
+            self.assertIn(f'<span class="chip grey">{label}</span>', dm_notices, kind)
+        self.assertIn("&lt;script&gt;&amp;&quot;quote&quot;", dm_notices)
+        self.assertNotIn("<script>", dm_notices)
+
+        # 2. render_dm: rescued item where ours_lifetime differs from cycle -> Ours vs rest of squad uses ours_lifetime.
+        b_rescue = spec_board()
+        (
+            b_rescue.item(1, area="Proj\\Core")
+            .at("2026-10-20 09:00", iteration="Proj\\Old", assigned=EXT, state="Active")
+            .at("2026-11-09 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-11-11 09:00", state="Closed")
+        )
+        (
+            b_rescue.item(2, area="Proj\\Core")
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        res_rescue, _ = run_s29(b_rescue)
+        self.assertEqual(res_rescue["cycle"]["median"], 3)
+        self.assertEqual(res_rescue["ours_lifetime"]["median"], 23)
+        dm_rescue = render_dm("S29", [res_rescue], gen)
+        self.assertIn("<th>Lifetime cycle median</th><th>Lifetime P85</th>", dm_rescue)
+        self.assertIn(
+            "<td><b>Our engineers</b></td><td>1</td><td>1</td><td>23 d</td><td>23 d</td>", dm_rescue
+        )
+
+        # 3. render_manager: partial measured build count + other_unplanned Scope suffix + 3 unplanned origins.
+        b_mgr = spec_board()
+        # Pre-sprint close (before Nov 2 00:00Z, measured build)
+        (
+            b_mgr.item(1, title="Pre")
+            .at("2026-10-31 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-11-01 10:00", state="Closed")
+        )
+        # Day 1 create & close (measured build)
+        (
+            b_mgr.item(2, title="DayOne")
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-11-02 15:00", state="Closed")
+        )
+        # Direct mid-sprint close (unmeasured build -> n=2 < scored=3)
+        b_mgr.item(3, title="Direct").at(
+            "2026-11-05 10:00", iteration=S29_PATH, assigned=MAYA, state="Closed"
+        )
+        res_mgr, _ = run_s29(b_mgr)
+        self.assertEqual((res_mgr["build"]["n"], res_mgr["build"]["scored"]), (2, 3))
+        self.assertEqual(res_mgr["other_unplanned"], [1, 2, 3])
+        mgr_html = render_manager("S29", [res_mgr], gen)
+        self.assertIn("build time, median (last 3 sprints, 2 of 3 measured)", mgr_html)
+        self.assertIn("+3 other unplanned delivered", mgr_html)
+        self.assertIn("<td>Pre-sprint</td>", mgr_html)
+        self.assertIn("<td>Day 1</td>", mgr_html)
+        self.assertIn("<td>Direct / post-sprint close</td>", mgr_html)
+
+    def test_unsettled_sprints_report_fallback_person_exclusion_and_named_error(self):
+        def setup_dir(tmp: str, board: Board, fetched: str) -> Path:
+            root = Path(tmp)
+            vac = root / "vac.xlsx"
+            rows = calendar_rows()
+            rows[4] = {4: "Maya Brook", 3: "Alfa"}
+            del rows[5]
+            build_workbook(str(vac), rows, ["G2:AJ2", "AK2:BO2"])
+            cfg = spec_config()
+            cfg.vacations = str(vac)
+            save_config(tmp, cfg)
+            write_team(str(root / "team.csv"), [PEOPLE[0]])
+            (root / "cache").mkdir()
+            (root / CACHE_FILE).write_text(json.dumps(board.cache(fetched=fetched)), encoding="utf-8")
+            return root
+
+        # 1. All-teams-unsettled report --offline: exits 0, warns, prints No settled sprint, does not crash.
+        with tempfile.TemporaryDirectory() as tmp:
+            b = Board("UTC").sprint("S30", "2026-11-16", "2026-11-20", path=S30_PATH)
+            b.item(1).at("2026-11-16 09:00", iteration=S30_PATH, assigned=MAYA, state="Active")
+            setup_dir(tmp, b, fetched="2026-11-20T12:00:00Z")
+            out = io.StringIO()
+            code = cli.main(["--dir", tmp, "report", "--offline", "--today", "2026-11-23"], out=out)
+            text = out.getvalue()
+            self.assertEqual(code, 0, text)
+            self.assertIn("no earlier settled sprint available", text)
+            self.assertIn("ALFA: No settled sprint:", text)
+
+        # 2. person --offline excludes unsettled S30 and keeps settled S29; named --sprint S30 fails with error + next.
+        with tempfile.TemporaryDirectory() as tmp:
+            b = (
+                Board("UTC")
+                .sprint("S29", "2026-11-02", "2026-11-13", path=S29_PATH)
+                .sprint("S30", "2026-11-16", "2026-11-20", path=S30_PATH)
+            )
+            (
+                b.item(1)
+                .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+                .at("2026-11-06 09:00", state="Closed")
+            )
+            (
+                b.item(2)
+                .at("2026-11-16 09:00", iteration=S30_PATH, assigned=MAYA, state="Active")
+                .at("2026-11-18 09:00", state="Closed")
+            )
+            root = setup_dir(tmp, b, fetched="2026-11-20T12:00:00Z")
+            pout = io.StringIO()
+            pcode = cli.main(["--dir", tmp, "person", MAYA, "--offline", "--today", "2026-11-23"], out=pout)
+            self.assertEqual(pcode, 0, pout.getvalue())
+            self.assertIn("S30 ended after cached board data", pout.getvalue())
+            person_html = (root / "people" / "person_Maya_Brook_2026-11-23.html").read_text(encoding="utf-8")
+            self.assertIn("<td>S29</td>", person_html)
+            self.assertNotIn("S30", person_html)
+
+            err_out = io.StringIO()
+            ecode = cli.main(
+                ["--dir", tmp, "report", "--offline", "--today", "2026-11-23", "--sprint", "S30"],
+                out=err_out,
+            )
+            self.assertEqual(ecode, 1)
+            self.assertIn("error: cached board data ends before sprint S30 finished", err_out.getvalue())
+            self.assertIn("next: run without --offline after the sprint ends", err_out.getvalue())
+
+    def test_sprints_overlap_warnings_filtering_container_root_and_multi_root_tiebreak(self):
+        # 1. Explicit iteration_root with overlapping sprints emits warning.
+        b_ov = (
+            Board("UTC")
+            .sprint("S29-A", "2026-11-02", "2026-11-13", path="Proj\\TeamA\\S29-A")
+            .sprint("S29-B", "2026-11-09", "2026-11-20", path="Proj\\TeamA\\S29-B")
+        )
+        cfg_ov = spec_config()
+        cfg_ov.teams["ALFA"]["iteration_root"] = "Proj\\TeamA"
+        warns: list[str] = []
+        team_sprints(b_ov.cache(), cfg_ov, PEOPLE, "ALFA", obs_end=OBS_END_S29, warnings_out=warns)
+        self.assertTrue(any("contains overlapping sprints" in w for w in warns), warns)
+
+        # 2. Explicit iteration_root matching 0 sprints: warns, _no_sprint explains, run_report flushes on _pick raise.
+        cfg_zero = spec_config()
+        cfg_zero.teams["ALFA"]["iteration_root"] = "Proj\\Ghost"
+        w_zero: list[str] = []
+        self.assertEqual(
+            team_sprints(b_ov.cache(), cfg_zero, PEOPLE, "ALFA", obs_end=OBS_END_S29, warnings_out=w_zero),
+            [],
+        )
+        self.assertTrue(any("matched no valid sprints" in w for w in w_zero), w_zero)
+        self.assertIn("No sprints matched:", _no_sprint(b_ov.cache(), cfg_zero, PEOPLE, "ALFA", OBS_END_S29))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vac = root / "vac.xlsx"
+            rows = calendar_rows()
+            rows[4] = {4: "Maya Brook", 3: "Alfa"}
+            del rows[5]
+            build_workbook(str(vac), rows, ["G2:AJ2", "AK2:BO2"])
+            cfg_zero.vacations = str(vac)
+            save_config(tmp, cfg_zero)
+            write_team(str(root / "team.csv"), [PEOPLE[0]])
+            (root / "cache").mkdir()
+            (root / CACHE_FILE).write_text(
+                json.dumps(b_ov.cache(fetched="2026-11-30T00:00:00Z")), encoding="utf-8"
+            )
+            out = io.StringIO()
+            code = cli.main(["--dir", tmp, "report", "--offline", "--today", "2026-11-25"], out=out)
+            self.assertEqual(code, 1)
+            self.assertIn(
+                "warning: team ALFA iteration_root 'Proj\\Ghost' matched no valid sprints", out.getvalue()
+            )
+            self.assertIn("error: no sprint ended before 2026-11-25", out.getvalue())
+
+        # 3. Explicit container-qualified iteration_root (Proj\TeamA\2026) vs project root (Proj).
+        b_cont = (
+            Board("UTC")
+            .sprint("S29", "2026-11-02", "2026-11-13", path="Proj\\TeamA\\2026\\S29")
+            .sprint("S1", "2027-01-04", "2027-01-15", path="Proj\\TeamA\\2027\\S1")
+            .sprint("RootS29", "2026-11-02", "2026-11-13", path="Proj\\RootS29")
+            .sprint("TeamBS28", "2026-10-19", "2026-10-30", path="Proj\\TeamB\\S28")
+        )
+        cfg_cont = spec_config()
+        cfg_cont.teams["ALFA"]["iteration_root"] = "Proj\\TeamA\\2026"
+        self.assertEqual(
+            [s["path"] for s in team_sprints(b_cont.cache(), cfg_cont, PEOPLE, "ALFA")],
+            ["Proj\\TeamA\\2026\\S29"],
+        )
+        cfg_proj = spec_config()
+        cfg_proj.teams["ALFA"]["iteration_root"] = "Proj"
+        self.assertEqual(
+            [s["path"] for s in team_sprints(b_cont.cache(), cfg_proj, PEOPLE, "ALFA")],
+            ["Proj\\RootS29"],
+        )
+
+        # 4. Inferred iteration_root with overlapping sprints: warns to pin, keeps seen + non-overlapping, drops unseen parallel.
+        b_inf = (
+            Board("UTC")
+            .sprint("S28", "2026-10-19", "2026-10-30", path="Proj\\S28")
+            .sprint("S29-Seen", "2026-11-02", "2026-11-13", path="Proj\\S29-Seen")
+            .sprint("S29-Other", "2026-11-02", "2026-11-13", path="Proj\\S29-Other")
+        )
+        b_inf.item(1).at("2026-11-02 09:00", iteration="Proj\\S29-Seen", assigned=MAYA, state="Active")
+        w_inf: list[str] = []
+        inf_sprints = team_sprints(
+            b_inf.cache(), spec_config(), PEOPLE, "ALFA", obs_end=OBS_END_S29, warnings_out=w_inf
+        )
+        self.assertEqual([s["path"] for s in inf_sprints], ["Proj\\S28", "Proj\\S29-Seen"])
+        self.assertTrue(any('set "iteration_root" for ALFA' in w for w in w_inf), w_inf)
+
+        # 5. Multi-root auto-inference tie-breaking: active_us > owned_items > lexicographic.
+        # 5a: Higher active_us on TrackB beats 3 proposed-only items on TrackA.
+        b_t1 = (
+            Board("UTC")
+            .sprint("A1", "2026-11-02", "2026-11-13", path="Proj\\TrackA\\A1")
+            .sprint("B1", "2026-11-02", "2026-11-13", path="Proj\\TrackB\\B1")
+        )
+        for iid in (1, 2, 3):
+            b_t1.item(iid).at("2026-11-02 09:00", iteration="Proj\\TrackA\\A1", assigned=MAYA, state="New")
+        b_t1.item(4).at("2026-11-02 09:00", iteration="Proj\\TrackB\\B1", assigned=MAYA, state="Active").at(
+            "2026-11-03 09:00", state="Closed"
+        )
+        self.assertEqual(
+            [
+                s["path"]
+                for s in team_sprints(b_t1.cache(), spec_config(), PEOPLE, "ALFA", obs_end=OBS_END_S29)
+            ],
+            ["Proj\\TrackB\\B1"],
+        )
+
+        # 5b: Equal active_us (both 0) breaks by owned_items count (TrackB has 2 vs TrackA has 1).
+        b_t2 = (
+            Board("UTC")
+            .sprint("A1", "2026-11-02", "2026-11-13", path="Proj\\TrackA\\A1")
+            .sprint("B1", "2026-11-02", "2026-11-13", path="Proj\\TrackB\\B1")
+        )
+        b_t2.item(1).at("2026-11-02 09:00", iteration="Proj\\TrackA\\A1", assigned=MAYA, state="New")
+        b_t2.item(2).at("2026-11-02 09:00", iteration="Proj\\TrackB\\B1", assigned=MAYA, state="New")
+        b_t2.item(3).at("2026-11-02 09:00", iteration="Proj\\TrackB\\B1", assigned=MAYA, state="New")
+        self.assertEqual(
+            [
+                s["path"]
+                for s in team_sprints(b_t2.cache(), spec_config(), PEOPLE, "ALFA", obs_end=OBS_END_S29)
+            ],
+            ["Proj\\TrackB\\B1"],
+        )
+
+        # 5c: Equal active_us and equal owned_items breaks lexicographically (TrackA < TrackB).
+        b_t3 = (
+            Board("UTC")
+            .sprint("A1", "2026-11-02", "2026-11-13", path="Proj\\TrackA\\A1")
+            .sprint("B1", "2026-11-02", "2026-11-13", path="Proj\\TrackB\\B1")
+        )
+        b_t3.item(1).at("2026-11-02 09:00", iteration="Proj\\TrackA\\A1", assigned=MAYA, state="New")
+        b_t3.item(2).at("2026-11-02 09:00", iteration="Proj\\TrackB\\B1", assigned=MAYA, state="New")
+        self.assertEqual(
+            [
+                s["path"]
+                for s in team_sprints(b_t3.cache(), spec_config(), PEOPLE, "ALFA", obs_end=OBS_END_S29)
+            ],
+            ["Proj\\TrackA\\A1"],
+        )
+
+    def test_open_handoff_recipient_in_protected_and_unassigned_states(self):
+        for label, reviewer in (("our_engineer", MAYA), ("unassigned", None), ("peer_reviewer", LENA)):
+            with self.subTest(reviewer=label):
+                b = spec_board()
+                (
+                    b.item(1)
+                    .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+                    .at("2026-11-03 09:00", assigned=EXT)
+                    .at("2026-11-06 09:00", state="In Review", assigned=reviewer)
+                )
+                res, t = run_s29(b)
+                _, _, t1 = t.instants(b.sprints[0])
+                self.assertFalse(t.ours_open(t.hist[1], t1))
+                self.assertEqual(
+                    [(n["id"], n["kind"]) for n in res["notices"]], [(1, "external_handoff_away")]
+                )
+                text = res["notices"][0]["text"]
+                self.assertIn("(our team built 1 day)", text)
+                for forbidden in ("Maya", "Lena", MAYA, LENA, EXT):
+                    self.assertNotIn(forbidden, text)
+
+        # When our_build_us == 0 (planned in New, then EXT builds and moves to In Review assigned to MAYA).
+        b0 = spec_board()
+        (
+            b0.item(1)
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="New")
+            .at("2026-11-03 09:00", state="Active", assigned=EXT)
+            .at("2026-11-06 09:00", state="In Review", assigned=MAYA)
+        )
+        res0, _ = run_s29(b0)
+        self.assertEqual([(n["id"], n["kind"]) for n in res0["notices"]], [(1, "external_handoff_away")])
+        self.assertNotIn("our team built", res0["notices"][0]["text"])
+
+    def test_blank_team_roster_recipient_emits_roster_handoff_notice(self):
+        sam = "sam@v"
+        people = [*PEOPLE, Person("Sam Roe", [sam], "", None, None)]
+        for label, close_item in (("open", False), ("delivered", True)):
+            with self.subTest(mode=label):
+                b = spec_board()
+                it = (
+                    b.item(1)
+                    .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+                    .at("2026-11-03 09:00", assigned=sam)
+                )
+                if close_item:
+                    it.at("2026-11-06 09:00", state="Closed")
+                res, _ = run_s29(b, people=people)
+                self.assertEqual([(n["id"], n["kind"]) for n in res["notices"]], [(1, "roster_handoff")])
+                self.assertIn("no team in team.csv", res["notices"][0]["text"])
+
+    def test_strict_fetched_validation_and_empty_history_guard(self):
+        base = spec_board().cache()
+        cfg = spec_config()
+        invalid_cases: list[tuple[str, dict]] = [
+            ("missing", {k: v for k, v in base.items() if k != "fetched"}),
+            ("empty", dict(base, fetched="")),
+            ("none", dict(base, fetched=None)),
+            ("int", dict(base, fetched=123)),
+            ("bad_iso", dict(base, fetched="not-a-date")),
+        ]
+        for label, bad_data in invalid_cases:
+            with self.subTest(fetched_case=label):
+                with self.assertRaises(AdoError) as ctx:
+                    _observation_bounds(bad_data, cfg, date(2026, 11, 14), True, io.StringIO())
+                self.assertEqual(ctx.exception.next_step, "run without --offline")
+        with self.assertRaises(ValueError):
+            History([], [])
+
+    def test_every_actionable_badge_kind_is_registered_in_kind_labels(self):
+        self.assertLessEqual(set(_BADGES.keys()), set(_KIND_LABELS.keys()))
 
 
 if __name__ == "__main__":

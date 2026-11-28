@@ -319,9 +319,10 @@ def fetch(
     warn: Callable[[str], None] = lambda line: None,
     known: Sequence[int] = (),
 ) -> dict:
-    """Revisions of the query's items, their children, items assigned to `emails` since
-    `history_days` before `today` and the `known` (cached) items; raises AdoError when nothing
-    comes back. "requested" lists every id asked for, for save_cache."""
+    """Revisions of the query's items, items assigned to `emails` since `history_days` before
+    `today`, the `known` (cached) items, direct children of those merged items, and parent items
+    of unlisted Bugs (to resolve Bug counting level); raises AdoError when nothing comes back.
+    "requested" lists every id asked for, for save_cache."""
     since = date.fromordinal(today.toordinal() - history_days)
     query_ids = set(client.query_ids(query, since))
     ids = set(query_ids)
@@ -332,6 +333,7 @@ def fetch(
     ids |= set(known)
     for chunk in _chunks(sorted(ids)):
         ids.update(client.wiql(scope + f"[System.Parent] IN ({','.join(map(str, chunk))})"))
+    bug_parents: list[int] = []
     with ThreadPoolExecutor(WORKERS) as pool:
         raws = [r for revs in pool.map(client.revisions, sorted(ids)) for r in revs]
         if not raws:
@@ -359,6 +361,10 @@ def fetch(
     rows = [_flatten(raw, categories) for raw in raws]
     rows.sort(key=lambda r: (r["id"], r["rev"]))
     found = {r["id"] for r in rows}
+
+    def _sample(xs: list[int]) -> str:
+        return ", ".join(f"#{i}" for i in xs[:5]) + (", ..." if len(xs) > 5 else "")
+
     missing = query_ids - found - set(known)
     if missing:
         warn(
@@ -367,10 +373,21 @@ def fetch(
         )
     gone = sorted(set(known) - found)
     if gone:
-        gone_sample = ", ".join(f"#{i}" for i in gone[:5]) + (", ..." if len(gone) > 5 else "")
         warn(
             f"{len(gone)} saved work items returned no history and were dropped (deleted or no longer "
-            f"readable): {gone_sample}"
+            f"readable): {_sample(gone)}"
+        )
+    missing_bug_parents = sorted(set(bug_parents) - found)
+    if missing_bug_parents:
+        warn(
+            f"{len(missing_bug_parents)} parent work items of unlisted Bugs returned no history "
+            f"(Bug counting level may default to stories): {_sample(missing_bug_parents)}"
+        )
+    missing_expanded = sorted((ids - found) - query_ids - set(known) - set(bug_parents))
+    if missing_expanded:
+        warn(
+            f"{len(missing_expanded)} expanded child or assigned work items returned no history "
+            f"(possible area-path permission gaps): {_sample(missing_expanded)}"
         )
     iterations = client.iterations()
     iterations.sort(key=lambda i: (i["start"], i["path"]))

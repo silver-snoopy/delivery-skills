@@ -5,6 +5,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Collection, Iterable, Sequence
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from itertools import pairwise
+from typing import NamedTuple
 
 ACTIVE = ("InProgress", "Resolved")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -53,14 +54,28 @@ def parse_ts(text: str) -> datetime:
     return from_us(parse_ts_us(text)[0])
 
 
-def compute_observation_bounds(
-    fetched_text: str, today: date, tz: tzinfo, explicit_today: bool
-) -> tuple[int, int, int]:
-    """Return (trusted_fetched_us, fetch_vis_bound, obs_end); settle_bound = min(trusted_fetched_us, obs_end)."""
+class ObsBounds(NamedTuple):
+    trusted_fetched_us: int
+    fetch_vis_bound: int
+    obs_end: int
+
+    @property
+    def settle_bound(self) -> int:
+        return min(self.trusted_fetched_us, self.obs_end)
+
+
+class Event(NamedTuple):
+    rev: int
+    t_eff: int
+    row: dict
+
+
+def compute_observation_bounds(fetched_text: str, today: date, tz: tzinfo, explicit_today: bool) -> ObsBounds:
+    """Return ObsBounds(trusted_fetched_us, fetch_vis_bound, obs_end)."""
     trusted, has_frac = parse_ts_us(fetched_text)
     vis = trusted + (1 if has_frac else 1_000_000)
     day_us = to_us(day_start(today, tz))
-    return trusted, vis, (day_us if explicit_today and day_us < vis else vis)
+    return ObsBounds(trusted, vis, day_us if explicit_today and day_us < vis else vis)
 
 
 def norm_tags(row: dict) -> set[str]:
@@ -106,12 +121,6 @@ def is_building_state(row: dict, waiting_states: _States, hold_states: _States, 
     return is_active(row) and not is_protected(row, waiting_states, hold_states, test_states)
 
 
-def is_unprotected_proposed(
-    row: dict, waiting_states: _States, hold_states: _States, test_states: _States
-) -> bool:
-    return row["category"] == "Proposed" and not is_protected(row, waiting_states, hold_states, test_states)
-
-
 def semantic_key(row: dict) -> tuple:
     return (*(row.get(k) for k in _SEMANTIC), tuple(sorted(norm_tags(row))))
 
@@ -126,23 +135,26 @@ def day_end(d: date, tz: tzinfo) -> datetime:
 
 class History:
     def __init__(self, rows: list[dict], not_delivered: Sequence[str]):
-        self.rows = sorted(rows, key=lambda r: r["rev"])
-        self.times_us: list[int] = []
+        if not rows:
+            raise ValueError("History requires at least one revision")
+        self.rows = tuple(sorted(rows, key=lambda r: r["rev"]))
+        times_us: list[int] = []
         self.monotonic_warnings: list[str] = []
         for row in self.rows:
             raw_us = parse_ts_us(row["changed"])[0]
-            if self.times_us and raw_us < self.times_us[-1]:
+            if times_us and raw_us < times_us[-1]:
                 self.monotonic_warnings.append(f"work item #{row['id']} rev {row['rev']} timestamp regressed")
-                raw_us = self.times_us[-1]
-            self.times_us.append(raw_us)
-        self.times = [from_us(u) for u in self.times_us]
-        self.not_delivered = {r.strip().lower() for r in not_delivered}
+                raw_us = times_us[-1]
+            times_us.append(raw_us)
+        self.times_us = tuple(times_us)
+        self.times = tuple(from_us(u) for u in self.times_us)
+        self.not_delivered = frozenset(r.strip().lower() for r in not_delivered)
         last = self.rows[-1]
         self.id, self.type, self.title, self.parent = last["id"], last["type"], last["title"], last["parent"]
 
-    def visible_events(self, obs_end: int | None = None) -> list[tuple[int, int, dict]]:
+    def visible_events(self, obs_end: int | None = None) -> list[Event]:
         return [
-            (r["rev"], t, r)
+            Event(r["rev"], t, r)
             for r, t in zip(self.rows, self.times_us, strict=True)
             if obs_end is None or t < obs_end
         ]
@@ -157,10 +169,10 @@ class History:
     def state_at_us(self, t_us: int, obs_end: int | None = None) -> dict | None:
         return self.state_before(t_us + 1, obs_end)
 
-    def first_delivered_event(self, obs_end: int | None = None) -> tuple[int, int, dict] | None:
-        for rev, t_eff, row in self.visible_events(obs_end):
-            if row["category"] == "Completed" and not self.cut(row):
-                return (rev, t_eff, row)
+    def first_delivered_event(self, obs_end: int | None = None) -> Event | None:
+        for ev in self.visible_events(obs_end):
+            if ev.row["category"] == "Completed" and not self.cut(ev.row):
+                return ev
         return None
 
     def last_semantic_change_us(self, before_us: int, obs_end: int | None = None) -> int | None:

@@ -307,7 +307,7 @@ class SprintFigureTests(unittest.TestCase):
         )
         b.item(2).at("2026-09-02 09:00", iteration="Proj\\Six weeks", assigned=MAYA)
         names = [s["name"] for s in team_sprints(b.cache(), config(), PEOPLE, "ALFA")]
-        self.assertEqual(names, ["Six weeks", "S29"])
+        self.assertEqual(names, ["Six weeks", "S28", "S29"])
 
     def test_team_sprints(self):
         b = board().sprint("S30", "2026-11-10", "2026-11-21")
@@ -320,26 +320,28 @@ class SprintFigureTests(unittest.TestCase):
         def names(team, until=None):
             return [s["name"] for s in team_sprints(data, config(), PEOPLE, team, until)]
 
-        self.assertEqual(names("beta"), ["S28"])
-        self.assertEqual(names("ALFA"), ["S28", "S29"])
-        self.assertEqual(names("ALFA", parse_ts("2026-11-08T00:00:00Z")), ["S29"])
+        self.assertEqual(names("beta"), ["S28", "S29", "S30"])
+        self.assertEqual(names("ALFA"), ["S28", "S29", "S30"])
+        self.assertEqual(names("ALFA", parse_ts("2026-11-08T00:00:00Z")), ["S28", "S29"])
 
-    def test_never_active_item_reassigned_away_is_not_ours(self):
+    def test_never_active_item_reassigned_away_is_planned_and_removed(self):
         b = board()
         b.item(1).at("2026-10-26 09:00", iteration=S29, assigned=MAYA).at("2026-11-02 09:00", assigned=PO)
-        self.assertEqual(kinds(run(b, "ALFA", "S29"), 1), [])
+        self.assertEqual(kinds(run(b, "ALFA", "S29"), 1), ["planned", "removed"])
 
     def test_never_active_item_reassigned_in_is_added_not_planned(self):
         b = board()
         b.item(1).at("2026-10-26 09:00", iteration=S29, assigned=PO).at("2026-11-02 09:00", assigned=MAYA)
         self.assertEqual(kinds(run(b, "ALFA", "S29"), 1), ["added"])
 
-    def test_active_item_reassigned_away_still_ours(self):
+    def test_active_item_reassigned_away_is_planned_and_removed(self):
         b = board()
         b.item(1).at("2026-10-26 09:00", iteration=S29, assigned=MAYA, state="Active").at(
             "2026-11-02 09:00", assigned=PO
         )
-        self.assertEqual(kinds(run(b, "ALFA", "S29"), 1), ["planned", "carry"])
+        t = run(b, "ALFA", "S29")
+        self.assertEqual(kinds(t, 1), ["planned", "removed"])
+        self.assertEqual([(n["id"], n["kind"]) for n in t["notices"]], [(1, "external_handoff_away")])
 
     def test_reassigned_to_us_mid_sprint_moved_on_is_added_not_planned_or_carry(self):
         # appears on the sprint unassigned, is assigned to us, then moves to the next sprint
@@ -428,16 +430,16 @@ class SprintFigureTests(unittest.TestCase):
         self.assertEqual(
             t["delivered_items"],
             [
-                {"id": 1, "title": "Upload", "planned": True, "late": False},
-                {"id": 3, "title": "Export", "planned": False, "late": False},
+                {"id": 1, "title": "Upload", "planned": True, "origin": "Planned", "late": False},
+                {"id": 3, "title": "Export", "planned": False, "origin": "Added", "late": False},
             ],
         )
         self.assertEqual(
             t["worked_items"],
             [
-                {"id": 1, "title": "Upload", "delivered": True},
-                {"id": 3, "title": "Export", "delivered": True},
-                {"id": 2, "title": "Retry", "delivered": False},
+                {"id": 1, "title": "Upload", "delivered": True, "disposition": "delivered"},
+                {"id": 3, "title": "Export", "delivered": True, "disposition": "delivered"},
+                {"id": 2, "title": "Retry", "delivered": False, "disposition": "in progress"},
             ],
         )
 
@@ -490,7 +492,7 @@ class SprintFigureTests(unittest.TestCase):
         first = run(build(False), "ALFA", "S29")
         self.assertEqual(first, run(build(False), "ALFA", "S29"))
         self.assertEqual(
-            (first["delivered"], [r["sprint"] for r in first["trend"]]), ([1, 10], ["S28", "S29"])
+            (first["delivered"], [r["sprint"] for r in first["trend"]]), ([1, 10], ["S27", "S28", "S29"])
         )
         self.assertEqual(first["rest"]["delivered"], 1)
         self.assertEqual([p["delivered"] for p in first["people"]], [[], [1, 10]])

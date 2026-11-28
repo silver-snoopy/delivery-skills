@@ -161,10 +161,6 @@ def lit(text: str) -> str:
     return text.replace("'", "''")
 
 
-def _quote(text: str) -> str:
-    return urllib.parse.quote(text, safe="")
-
-
 def _chunks(items: list, size: int = BATCH):
     for i in range(0, len(items), size):
         yield items[i : i + size]
@@ -226,7 +222,8 @@ class Client:
             raise
 
     def categories(self, wtype: str) -> dict[str, str]:
-        res = self.http("GET", self._api(f"wit/workitemtypes/{_quote(wtype)}/states"), None)
+        q = urllib.parse.quote(wtype, safe="")
+        res = self.http("GET", self._api(f"wit/workitemtypes/{q}/states"), None)
         return {s["name"]: s.get("category") for s in res.get("value") or []}
 
     def iterations(self) -> list[dict]:
@@ -272,10 +269,6 @@ class Client:
             return [t["name"] for t in (res.get(key) or {}).get("workItemTypes") or []]
 
         return {"stories": names("requirementBacklog"), "tasks": names("taskBacklog")}
-
-
-def _id_list(ids: list[int]) -> str:
-    return f"({','.join(str(i) for i in ids)})"
 
 
 def _flatten(raw: dict, categories: dict[tuple[str, str], str]) -> dict:
@@ -333,23 +326,37 @@ def fetch(
     query_ids = set(client.query_ids(query, since))
     ids = set(query_ids)
     scope = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND "
-    for chunk in _chunks(sorted(ids)):
-        ids.update(client.wiql(scope + "[System.Parent] IN " + _id_list(chunk)))
     for chunk in _chunks(sorted(emails), 20):
         ever = " OR ".join(f"[System.AssignedTo] EVER '{lit(e)}'" for e in chunk)
         ids.update(client.wiql(f"{scope}[System.ChangedDate] >= '{since.isoformat()}' AND ({ever})"))
     ids |= set(known)
+    for chunk in _chunks(sorted(ids)):
+        ids.update(client.wiql(scope + f"[System.Parent] IN ({','.join(map(str, chunk))})"))
     with ThreadPoolExecutor(WORKERS) as pool:
         raws = [r for revs in pool.map(client.revisions, sorted(ids)) for r in revs]
+        if not raws:
+            raise AdoError(
+                "the query returned no work items", "check the query and your access to its area paths"
+            )
+        levels = client.levels()
+        if "Bug" not in set(levels.get("stories") or ()) | set(levels.get("tasks") or ()):
+            bug_parents = sorted(
+                {
+                    p
+                    for r in raws
+                    if (f := r.get("fields") or {}).get("System.WorkItemType") == "Bug"
+                    and isinstance(p := f.get("System.Parent"), int)
+                    and p not in ids
+                }
+            )
+            if bug_parents:
+                ids.update(bug_parents)
+                raws.extend(r for revs in pool.map(client.revisions, bug_parents) for r in revs)
     types = sorted(
         {t for r in raws for t in [(r.get("fields") or {}).get("System.WorkItemType")] if isinstance(t, str)}
     )
     categories = {(t, state): cat for t in types for state, cat in client.categories(t).items()}
     rows = [_flatten(raw, categories) for raw in raws]
-    if not rows:
-        raise AdoError(
-            "the query returned no work items", "check the query and your access to its area paths"
-        )
     rows.sort(key=lambda r: (r["id"], r["rev"]))
     found = {r["id"] for r in rows}
     missing = query_ids - found - set(known)
@@ -369,8 +376,8 @@ def fetch(
     iterations.sort(key=lambda i: (i["start"], i["path"]))
     parents = client.titles(sorted({r["parent"] for r in rows if r["parent"] is not None}))
     data = {
-        "fetched": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "levels": client.levels(),
+        "fetched": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "levels": levels,
         "iterations": iterations,
         "revisions": rows,
         "parents": parents,

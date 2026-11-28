@@ -6,9 +6,10 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import date
+from itertools import pairwise
 from typing import Any
 
 from ledger.replay import local_tz
@@ -25,7 +26,9 @@ DEFAULT_NOT_DELIVERED = [
 ]
 DEFAULT_MANAGER_METRICS = ("planned", "delivered", "throughput", "build_time", "first_pass")
 KNOWN_METRICS = (*DEFAULT_MANAGER_METRICS, "po_satisfaction")
-_TEAM_KEYS = {"count", "metrics", "show_flow"}
+_TEAM_KEYS = {"count", "metrics", "show_flow", "iteration_root"}
+_PERIOD_SEG = re.compile(r"^(?:\d{4}|Q[1-4]|PI[-_ ]?\d+)$", re.I)
+_MAX_SPRINT_DAYS = 42
 CONFIG_FILE = "config.json"
 TEAM_COLUMNS = ["name", "email", "team", "joined", "left", "allocation"]
 
@@ -78,8 +81,7 @@ def merge_staff(pairs: list[tuple[str, str]]) -> dict[str, list[str]]:
 
 
 def _date(text: str | None) -> date | None:
-    cleaned = (text or "").strip()
-    return date.fromisoformat(cleaned) if cleaned else None
+    return date.fromisoformat(cleaned) if (cleaned := (text or "").strip()) else None
 
 
 def read_team(path: str) -> list[Person]:
@@ -111,17 +113,10 @@ def write_team(path: str, people: list[Person]) -> None:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(TEAM_COLUMNS)
         for p in people:
+            joined = p.joined.isoformat() if p.joined else ""
+            left = p.left.isoformat() if p.left else ""
             for email in p.emails or [""]:
-                w.writerow(
-                    [
-                        p.name,
-                        email,
-                        p.team,
-                        p.joined.isoformat() if p.joined else "",
-                        p.left.isoformat() if p.left else "",
-                        f"{p.allocation:g}",
-                    ]
-                )
+                w.writerow([p.name, email, p.team, joined, left, f"{p.allocation:g}"])
 
 
 def email_index(people: list[Person]) -> dict[str, Person]:
@@ -200,6 +195,10 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
             _check_metrics(entry["metrics"], f"team {team} metrics")
         if "show_flow" in entry and not isinstance(entry["show_flow"], bool):
             raise ValueError(f"config.json: team {team} show_flow must be a boolean")
+        if "iteration_root" in entry:
+            ir = entry["iteration_root"]
+            if not isinstance(ir, str) or not ir.strip().strip("\\"):
+                raise ValueError(f"config.json: team {team} iteration_root must be a non-empty string")
     local_tz(cfg.timezone)
     return cfg
 
@@ -226,13 +225,53 @@ def count_of(cfg: Config, team: str):
 
 
 def metrics_of(cfg: Config, team: str) -> list[str]:
-    entry = team_value(cfg.teams, team, {})
-    return list(entry.get("metrics", cfg.manager_metrics))
+    return list(team_value(cfg.teams, team, {}).get("metrics", cfg.manager_metrics))
 
 
 def show_flow_of(cfg: Config, team: str) -> bool:
-    entry = team_value(cfg.teams, team, {})
-    return entry.get("show_flow", cfg.show_flow)
+    return team_value(cfg.teams, team, {}).get("show_flow", cfg.show_flow)
+
+
+def iteration_root_of(cfg: Config, team: str) -> str | None:
+    val = team_value(cfg.teams, team, {}).get("iteration_root")
+    return val.strip().strip("\\") or None if isinstance(val, str) else None
+
+
+def _iter_days(it: dict | None) -> int | None:
+    if not it or not (it.get("start") and it.get("end")):
+        return None
+    return (date.fromisoformat(it["end"]) - date.fromisoformat(it["start"])).days + 1
+
+
+def root_of_iteration(path: str, iterations: dict[str, dict] | Sequence[dict] | None = None) -> str:
+    """Strip the sprint leaf and intermediate >42-day or year/quarter/PI containers."""
+    parts = [p for p in path.strip().strip("\\").split("\\") if p]
+    if len(parts) <= 1:
+        return "\\".join(parts)
+    it_map = (
+        iterations
+        if isinstance(iterations, dict)
+        else {it["path"]: it for it in (iterations or ()) if it.get("path")}
+    )
+    sprints = [
+        (p, date.fromisoformat(it["start"]), date.fromisoformat(it["end"]))
+        for p, it in it_map.items()
+        if (d := _iter_days(it)) is not None and 1 <= d <= _MAX_SPRINT_DAYS
+    ]
+    parts.pop()
+    while len(parts) > 1:
+        cur = "\\".join(parts)
+        days = _iter_days(it_map.get(cur))
+        if days is not None and days > _MAX_SPRINT_DAYS:
+            parts.pop()
+        elif days is None and _PERIOD_SEG.match(parts[-1]):
+            spans = sorted((s, e) for p, s, e in sprints if p.startswith(cur + "\\"))
+            if any(a[1] >= b[0] for a, b in pairwise(spans)):
+                break
+            parts.pop()
+        else:
+            break
+    return "\\".join(parts)
 
 
 @dataclass
@@ -299,12 +338,12 @@ SEVERITY = {"red": 0, "amber": 1, "grey": 2, "green": 3}
 
 
 def _section():
-    return dict(
-        {s: [] if s in ("Actions", "Resolved") else "" for s in _SECTIONS},
-        _extra=[],
-        _Actions_raw=[],
-        _Resolved_raw=[],
-    )
+    return {
+        **{s: [] if s in ("Actions", "Resolved") else "" for s in _SECTIONS},
+        "_extra": [],
+        "_Actions_raw": [],
+        "_Resolved_raw": [],
+    }
 
 
 def _warning(notes, text):
@@ -444,7 +483,8 @@ def _metadata(text):
 def _answered(meta):
     if not meta or not meta.get("date"):
         return ""
-    suffix = " " + ", ".join(_KIND_LABELS[k] for k in meta["kinds"]) if meta["kinds"] else ""
+    kinds = [k for k in meta.get("kinds") or () if k in _KIND_LABELS]
+    suffix = " " + ", ".join(_KIND_LABELS[k] for k in kinds) if kinds else ""
     return f"{meta['date']} {meta['level']}{suffix}"
 
 
@@ -509,13 +549,9 @@ def _reasons(notes: Notes) -> None:
         closed = notes.markers.get(team)
         team_state = notes.state.get(team, {})
         for row in sec["Actions"] + sec["Resolved"]:
-            if row["id"] is None or not row["answer"]:
+            if row["id"] is None or not (answer := _normal_answer(row["answer"])):
                 continue
-            answer = _normal_answer(row["answer"])
-            if not answer:
-                continue
-            meta = team_state.get(_key(row), {})
-            if _publishable_reason(meta, closed, answer):
+            if _publishable_reason(team_state.get(_key(row), {}), closed, answer):
                 team_reasons[row["id"]] = answer
 
 
@@ -550,7 +586,10 @@ def _read_notes(folder: str, *, warn_migration: bool = True) -> Notes:
                     if not isinstance(meta, dict) or not isinstance(meta.get("answer"), str):
                         raise ValueError("invalid answer state")
                     migrated = _normalize_state_entry(meta) or migrated
-                    if meta.get("date") and _metadata(_answered(meta)) is None:
+                    if meta.get("date") and (
+                        not set(meta.get("kinds") or ()) <= _KIND_LABELS.keys()
+                        or _metadata(_answered(meta)) is None
+                    ):
                         raise ValueError("invalid baseline")
             notes.state = saved["teams"]
             if migrated and warn_migration:
@@ -674,7 +713,8 @@ def _observe(notes, team, key, saved, row, closed, today, copied):
     if baseline is None and not invalid:
         source = row or previous or {}
         if "level" in source:
-            baseline = dict(date=today.isoformat(), level=source["level"], kinds=sorted(source["kinds"]))
+            kinds = sorted(k for k in source.get("kinds", ()) if k in _KIND_LABELS)
+            baseline = dict(date=today.isoformat(), level=source["level"], kinds=kinds)
     if baseline is None:
         _warning(notes, f"notes.md {team} {key} has invalid Answered; answer preserved without baseline")
     if copied:
@@ -705,7 +745,8 @@ def _reconcile_row(
     worse = False
     if answer and valid:
         higher = SEVERITY[row["level"]] < SEVERITY[meta["level"]]
-        new_kind = bool(set(row["kinds"]) - set(meta["kinds"]))
+        row_kinds = {k for k in row.get("kinds", ()) if k in _KIND_LABELS}
+        new_kind = bool(row_kinds - set(meta["kinds"]))
         ongoing = row["open"] or row["id"] is None
         new_sprint = ongoing and (meta.get("sprint") != row["sprint_path"] or meta.get("closed") != closed)
         worse = higher or new_kind or new_sprint

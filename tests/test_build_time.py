@@ -21,29 +21,47 @@ class BuildTimeTest(unittest.TestCase):
     def team(self):
         return _Team(self.board.cache(), self.cfg, [Person("Ada Vale", [ADA], "ALFA", None, None)], "ALFA")
 
+    def build_span(self, team, h):
+        ev = h.first_delivered_event(team.obs_end)
+        if ev is None or (bs := team.build_start(h, ev)) is None:
+            return None
+        return (bs, team.handoff(h, ev, bs))
+
+    def build_seconds(self, team, h):
+        bus = team.build_us(h)
+        return None if bus is None else bus / 1_000_000
+
+    def time_split(self, team, h):
+        fp = team.flow_parts(h)
+        return None if fp is None else (fp[0] / 1_000_000, fp[1] / 1_000_000, fp[2] / 1_000_000)
+
+    def waiting_states_seen(self, team, h):
+        fp = team.flow_parts(h)
+        return [] if fp is None else [s for s in team.cfg.waiting_states if s in fp[3]]
+
     def test_assignment_while_proposed_does_not_start_the_clock(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA).at("2026-11-04 09:00", state="Active").at(
             "2026-11-06 09:00", state="Ready for QA"
         ).at("2026-11-09 09:00", state="Closed")
         team = self.team()
         h = team.hist[1]
-        self.assertEqual(team.build_span(h), (h.times[1], h.times[2]))
-        self.assertEqual(team.build_seconds(h), 2 * 86400)
+        self.assertEqual(self.build_span(team, h), (h.times_us[1], h.times_us[2]))
+        self.assertEqual(self.build_seconds(team, h), 2 * 86400)
 
     def test_active_before_ours_is_not_build_time(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=PO, state="Active").at(
             "2026-11-03 09:00", assigned=ADA
         ).at("2026-11-05 09:00", state="Ready for QA").at("2026-11-09 09:00", state="Closed")
         team = self.team()
-        self.assertEqual(team.build_seconds(team.hist[1]), 2 * 86400)
+        self.assertEqual(self.build_seconds(team, team.hist[1]), 2 * 86400)
 
     def test_story_starts_when_child_task_is_ours(self):
         self.board.item(1).at("2026-11-02 09:00", state="Active").at(
             "2026-11-04 09:00", state="Ready for QA"
         ).at("2026-11-09 09:00", state="Closed")
-        self.board.item(2, "Task", parent=1).at("2026-11-03 09:00", assigned=ADA)
+        self.board.item(2, "Task", parent=1).at("2026-11-03 09:00", assigned=ADA, state="Active")
         team = self.team()
-        self.assertEqual(team.build_seconds(team.hist[1]), 1 * 86400)
+        self.assertEqual(self.build_seconds(team, team.hist[1]), 1 * 86400)
 
     def test_handoff_falls_back_to_done_without_test_states(self):
         self.cfg.test_states = []
@@ -51,7 +69,7 @@ class BuildTimeTest(unittest.TestCase):
             "2026-11-05 09:00", state="Closed"
         )
         team = self.team()
-        self.assertEqual(team.build_seconds(team.hist[1]), 3 * 86400)
+        self.assertEqual(self.build_seconds(team, team.hist[1]), 3 * 86400)
 
     def test_hold_and_blocked_inside_span_are_excluded(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Active").at(
@@ -60,7 +78,7 @@ class BuildTimeTest(unittest.TestCase):
             "2026-11-06 09:00", tags=[]
         ).at("2026-11-07 09:00", state="Ready for QA").at("2026-11-09 09:00", state="Closed")
         team = self.team()
-        self.assertEqual(team.build_seconds(team.hist[1]), 3 * 86400)
+        self.assertEqual(self.build_seconds(team, team.hist[1]), 3 * 86400)
 
     def test_rework_after_return_is_not_build_time(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Active").at(
@@ -70,9 +88,9 @@ class BuildTimeTest(unittest.TestCase):
         )
         team = self.team()
         h = team.hist[1]
-        self.assertEqual(team.build_seconds(h), 86400)
-        self.assertEqual(team.time_split(h), (86400, 2 * 86400, 2 * 86400))
-        self.assertEqual(sum(team.time_split(h)), (h.done_at - h.first_active).total_seconds())
+        self.assertEqual(self.build_seconds(team, h), 86400)
+        self.assertEqual(self.time_split(team, h), (86400, 2 * 86400, 2 * 86400))
+        self.assertEqual(sum(self.time_split(team, h)), (h.done_at - h.first_active).total_seconds())
 
     def test_not_measured_without_build_start(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Ready for QA").at(
@@ -82,70 +100,70 @@ class BuildTimeTest(unittest.TestCase):
         team = self.team()
         for i in (1, 2):
             with self.subTest(item=i):
-                self.assertIsNone(team.build_span(team.hist[i]))
-                self.assertIsNone(team.build_seconds(team.hist[i]))
-        self.assertEqual(team.time_split(team.hist[1]), (0, 3 * 86400, 0))
-        self.assertIsNone(team.time_split(team.hist[2]))
+                self.assertIsNone(self.build_span(team, team.hist[i]))
+                self.assertIsNone(self.build_seconds(team, team.hist[i]))
+        self.assertEqual(self.time_split(team, team.hist[1]), (0, 3 * 86400, 0))
+        self.assertIsNone(self.time_split(team, team.hist[2]))
 
     def test_waiting_states_seen_in_config_order(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Active").at(
             "2026-11-03 09:00", state="PO Review"
         ).at("2026-11-04 09:00", state="Ready for QA").at("2026-11-05 09:00", state="Closed")
         team = self.team()
-        self.assertEqual(team.waiting_states_seen(team.hist[1]), ["Ready for QA", "PO Review"])
+        self.assertEqual(self.waiting_states_seen(team, team.hist[1]), ["Ready for QA", "PO Review"])
 
     def test_open_item_has_no_timing(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Active")
         team = self.team()
         h = team.hist[1]
-        self.assertIsNone(team.build_span(h))
-        self.assertIsNone(team.build_seconds(h))
-        self.assertIsNone(team.time_split(h))
-        self.assertEqual(team.waiting_states_seen(h), [])
+        self.assertIsNone(self.build_span(team, h))
+        self.assertIsNone(self.build_seconds(team, h))
+        self.assertIsNone(self.time_split(team, h))
+        self.assertEqual(self.waiting_states_seen(team, h), [])
 
     def test_delivered_close_caps_handoff_before_later_test_entry(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Resolved").at(
             "2026-11-03 09:00", state="Closed"
         ).at("2026-11-04 09:00", state="Active").at("2026-11-05 09:00", state="Ready for QA")
         team = self.team()
-        self.assertEqual(team.build_seconds(team.hist[1]), 86400)
-        self.assertEqual(team.waiting_states_seen(team.hist[1]), [])
+        self.assertEqual(self.build_seconds(team, team.hist[1]), 86400)
+        self.assertEqual(self.waiting_states_seen(team, team.hist[1]), [])
 
     def test_build_start_after_delivered_close_is_not_measured(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA).at("2026-11-03 09:00", state="Closed").at(
             "2026-11-04 09:00", state="Active"
         ).at("2026-11-05 09:00", state="Ready for QA")
         team = self.team()
-        self.assertIsNone(team.build_span(team.hist[1]))
-        self.assertIsNone(team.time_split(team.hist[1]))
+        self.assertIsNone(self.build_span(team, team.hist[1]))
+        self.assertIsNone(self.time_split(team, team.hist[1]))
 
-    def test_reassignment_away_does_not_stop_build_time(self):
+    def test_reassignment_away_excludes_external_build_time(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Active").at(
             "2026-11-03 09:00", assigned=PO
         ).at("2026-11-05 09:00", state="Ready for QA").at("2026-11-06 09:00", state="Closed")
         team = self.team()
-        self.assertEqual(team.build_seconds(team.hist[1]), 3 * 86400)
+        self.assertEqual(self.build_seconds(team, team.hist[1]), 1 * 86400)
 
     def test_child_ownership_uses_parent_at_revision_time(self):
         self.board.item(1).at("2026-11-02 09:00", state="Active").at(
             "2026-11-05 09:00", state="Ready for QA"
         ).at("2026-11-06 09:00", state="Closed")
-        child = self.board.item(2, "Task").at("2026-11-02 09:00", assigned=ADA)
+        child = self.board.item(2, "Task").at("2026-11-02 09:00", assigned=ADA, state="Active")
         child.parent = 1
         child.at("2026-11-03 09:00")
         child.parent = None
         child.at("2026-11-04 09:00")
         team = self.team()
-        self.assertEqual(team.build_seconds(team.hist[1]), 2 * 86400)
+        self.assertEqual(self.build_seconds(team, team.hist[1]), 1 * 86400)
 
     def test_counted_children_do_not_start_parent_build_time(self):
         self.board.item(1).at("2026-11-02 09:00", state="Active").at("2026-11-05 09:00", state="Closed")
-        self.board.item(2, "Task", parent=1).at("2026-11-03 09:00", assigned=ADA)
+        self.board.item(2, "Task", parent=1).at("2026-11-03 09:00", assigned=ADA, state="Active")
         for count in ("tasks", ["User Story", "Task"]):
             with self.subTest(count=count):
                 self.cfg.teams["ALFA"]["count"] = count
                 team = self.team()
-                self.assertIsNone(team.build_span(team.hist[1]))
+                self.assertIsNone(self.build_span(team, team.hist[1]))
 
     def test_waiting_hold_and_blocked_overlap_is_subtracted_once(self):
         self.board.item(1).at("2026-11-02 09:00", assigned=ADA, state="Active").at(
@@ -155,8 +173,8 @@ class BuildTimeTest(unittest.TestCase):
         ).at("2026-11-07 09:00", state="Closed")
         team = self.team()
         h = team.hist[1]
-        self.assertEqual(team.build_seconds(h), 2 * 86400)
-        self.assertEqual(team.time_split(h), (2 * 86400, 3 * 86400, 0))
+        self.assertEqual(self.build_seconds(team, h), 2 * 86400)
+        self.assertEqual(self.time_split(team, h), (2 * 86400, 3 * 86400, 0))
 
 
 class BuildWindowTest(unittest.TestCase):
@@ -205,7 +223,7 @@ class BuildWindowTest(unittest.TestCase):
     def test_build_median_pooled_over_now_window(self):
         for i, s, days in ((1, 0, 10), (2, 1, 5), (3, 3, 7), (4, 4, 1), (5, 5, 2), (6, 6, 4)):
             self.deliver(i, s, days)
-        self.assertEqual(self.result()["build"], {"median": 2.0, "n": 3, "before": 6.0})
+        self.assertEqual(self.result()["build"], {"median": 2.0, "n": 3, "scored": 3, "before": 6.0})
 
     def test_build_uses_even_median_without_rounding_and_skips_unmeasured(self):
         self.deliver(1, 5, 1)
@@ -216,7 +234,7 @@ class BuildWindowTest(unittest.TestCase):
         self.board.item(3).at(s["start"] + " 09:00", iteration=s["path"], assigned=ADA).at(
             s["end"] + " 09:00", state="Closed"
         )
-        self.assertEqual(self.result()["build"], {"median": 0.625, "n": 2, "before": None})
+        self.assertEqual(self.result()["build"], {"median": 0.625, "n": 2, "scored": 3, "before": None})
 
     def test_throughput_per_ten_person_days(self):
         for i, s in enumerate((4, 4, 5, 5, 6, 6), 1):
@@ -277,18 +295,16 @@ class BuildWindowTest(unittest.TestCase):
 
     def test_no_measured_items_and_no_cycle(self):
         result = self.result()
-        self.assertEqual(result["build"], {"median": None, "n": 0, "before": None})
+        self.assertEqual(result["build"], {"median": None, "n": 0, "scored": 0, "before": None})
         self.assertIsNone(result["flow"])
         self.assertEqual(result["throughput"], {"per10": 0.0, "before": 0.0})
 
-    def test_flow_zero_elapsed_cycle_assigns_total_to_other(self):
+    def test_flow_zero_elapsed_cycle_omits_flow(self):
         s = self.board.sprints[6]
         self.board.item(1).at(s["start"] + " 09:00", iteration=s["path"], assigned=ADA, state="Active").at(
             s["start"] + " 09:00", state="Closed"
         )
-        self.assertEqual(
-            self.result()["flow"], {"total": 1, "building": 0, "waiting": 0, "other": 100, "states": []}
-        )
+        self.assertIsNone(self.result()["flow"])
 
     def test_trend_keeps_per_sprint_build_and_throughput(self):
         self.deliver(1, 4, 1)

@@ -31,11 +31,13 @@ from ledger.metrics import (
     WAIT_FLAG_DAYS,
     WAIT_RED_DAYS,
     WIP_FLAG,
+    histories,
+    shared_roster_ids,
     team_actions,
     team_sprint,
     team_sprints,
 )
-from ledger.replay import local_tz, parse_ts
+from ledger.replay import compute_observation_bounds, day_end, day_start, local_tz, parse_ts, to_us
 from ledger.xlsx import read_vacations, resolve_name
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -191,15 +193,26 @@ def _fig(n: str, label: str, key: bool = False, arrow: str = "", extra: str = ""
     )
 
 
-def _arrow(now_text: str, before_text: str | None, better: bool, sprints: list[str]) -> str:
+def _arrow(
+    now_text: str,
+    before_text: str | None,
+    better: bool,
+    sprints: list[str],
+    *,
+    now_val: float | None = None,
+    before_val: float | None = None,
+) -> str:
     if before_text is None or before_text == now_text or not sprints:
         return ""
-    try:
-        now, before = [
-            float(re.sub(r"<[^>]+>", "", v).split()[0].rstrip("%")) for v in (now_text, before_text)
-        ]
-    except ValueError:
-        return ""
+    if now_val is not None and before_val is not None:
+        now, before = float(now_val), float(before_val)
+    else:
+        try:
+            now, before = [
+                float(re.sub(r"<[^>]+>", "", v).split()[0].rstrip("%")) for v in (now_text, before_text)
+            ]
+        except ValueError:
+            return ""
     if now == before:
         return ""
     names = sprints[0] if len(sprints) == 1 else sprints[0] + "–" + sprints[-1]
@@ -211,7 +224,16 @@ def _arrow(now_text: str, before_text: str | None, better: bool, sprints: list[s
 
 
 def _decimal(value) -> str:
-    return "–" if value is None else f"{value:.1f}"
+    if value is None:
+        return "–"
+    v = 0.0 if abs(round(value, 1)) == 0 else value
+    return f"{v:.1f}"
+
+
+def _build_trend(value) -> str:
+    if value is None:
+        return "–"
+    return "<0.1" if 0 < value < 0.05 else _decimal(value)
 
 
 def _day_count(value: str) -> str:
@@ -254,16 +276,49 @@ def _po_satisfaction(t: dict) -> str:
 
 def _window_fig(t: dict, key: str, field: str, label: str, unit: str = "") -> str:
     value, before = t[key][field], t[key]["before"]
-    now = _day_count(_decimal(value)) if unit and value is not None else _decimal(value)
-    previous = None if before is None else (_day_count(_decimal(before)) if unit else _decimal(before))
+    is_build = key == "build"
+    if value is None:
+        now_text = now_html = "–"
+        now_val: float | None = None
+    elif is_build and 0 < value < 0.05:
+        now_text, now_html, now_val = "<0.1 day", "&lt;0.1 <small>day</small>", 0.0
+    else:
+        dec = _decimal(value)
+        now_text = _day_count(dec) if unit else dec
+        now_html = re.sub(r" (days?)$", r" <small>\1</small>", now_text)
+        now_val = float(dec)
+    if before is None:
+        prev_text: str | None = None
+        prev_val: float | None = None
+    elif is_build and 0 < before < 0.05:
+        prev_text, prev_val = "<0.1 day", 0.0
+    else:
+        bdec = _decimal(before)
+        prev_text = _day_count(bdec) if unit else bdec
+        prev_val = float(bdec)
     better = (
-        value is not None and before is not None and (value < before if key == "build" else value > before)
+        now_val is not None
+        and prev_val is not None
+        and (now_val < prev_val if is_build else now_val > prev_val)
     )
     return _fig(
-        re.sub(r" (days?)$", r" <small>\1</small>", now),
+        now_html,
         label,
-        arrow=_arrow(now, previous, better, t["windows"]["before"]),
+        arrow=_arrow(
+            now_text, prev_text, better, t["windows"]["before"], now_val=now_val, before_val=prev_val
+        ),
     )
+
+
+def _build_fig(t: dict) -> str:
+    b = t["build"]
+    scored = b.get("scored")
+    label = (
+        f"build time, median (last 3 sprints, {b['n']} of {scored} measured)"
+        if scored is not None and b.get("n", 0) < scored
+        else "build time, median (last 3 sprints)"
+    )
+    return _window_fig(t, "build", "median", label, " days")
 
 
 _METRIC_RENDERERS = {
@@ -286,8 +341,8 @@ _METRIC_RENDERERS = {
         lambda t, tr: ["Work items per 10 PD"] + [_decimal(s["per10"]) for s in tr],
     ),
     "build_time": (
-        lambda t: _window_fig(t, "build", "median", "build time, median (last 3 sprints)", " days"),
-        lambda t, tr: ["Build time median (days)"] + [_decimal(s["build"]) for s in tr],
+        _build_fig,
+        lambda t, tr: ["Build time median (days)"] + [_build_trend(s["build"]) for s in tr],
     ),
     "first_pass": (
         _first_pass,
@@ -330,7 +385,9 @@ def _scope(t: dict) -> str:
         if n
         else "no planned work items carried over"
     )
-    return _tag("p", f"Scope: {changes} · {carry}", "note")
+    other = t.get("other_unplanned") or ()
+    suffix = f" · +{len(other)} other unplanned delivered" if other else ""
+    return _tag("p", f"Scope: {changes} · {carry}{suffix}", "note")
 
 
 def _flow(t: dict) -> str:
@@ -394,9 +451,13 @@ def _delivered(t: dict) -> str:
     if not items:
         return _tag("p", "No work items delivered.", "note")
     late = sum(d["late"] for d in items)
-    head = ["Work item", "Title", "Planned or added"] + (["Late"] if late else [])
+    head = ["Work item", "Title", "Origin"] + (["Late"] if late else [])
     rows = [
-        [_tag("span", f"#{d['id']}", "id"), escape(d["title"] or ""), "Planned" if d["planned"] else "Added"]
+        [
+            _tag("span", f"#{d['id']}", "id"),
+            escape(d["title"] or ""),
+            escape(d.get("origin") or ("Planned" if d["planned"] else "Added")),
+        ]
         + ([_tag("span", "Late", "chip amber") if d["late"] else ""] if late else [])
         for d in items
     ]
@@ -454,9 +515,10 @@ def _footnote(dm: bool, teams: list[dict] | None = None) -> str:
             "its first day; work that becomes theirs later counts as added. Scope is set by the "
             "customer's product owner. A sprint gets credit for the work items closed while on its "
             "iteration, even after its end date. Cycle time = calendar days from first active to done, "
-            "inclusive; we show the median and the 85th percentile (P85), not averages, so figures can "
-            "differ from Azure DevOps widgets. Ages and the status rule use the team's P85 over its "
-            f"last {TREND} sprints. "
+            "inclusive; Ours vs rest of squad uses lifetime cycle time for both groups, while team ages, "
+            "P85 and signals start from our team's ownership episode. We show the median and the 85th "
+            "percentile (P85), not averages, so figures can differ from Azure DevOps widgets. Ages and "
+            f"the status rule use the team's P85 over its last {TREND} sprints. "
             "First-time pass = share of delivered work items never sent back from a test state "
             "and never reopened, counted per team; “not tracked” means no item moved back and "
             f"fewer than half of the delivered items went through a test state in the last {TREND} "
@@ -482,8 +544,10 @@ def _footnote(dm: bool, teams: list[dict] | None = None) -> str:
             f"day {NOT_STARTED_DAY}. Carry-over = unfinished planned item still on a sprint at sprint end "
             f"(red when carried {CARRIED_FLAG}+ sprints and older than P85). No work = available, not onboarding, "
             f"no open assignment; Too much WIP = over {WIP_FLAG} in progress; Nothing delivered = no delivery in "
-            "the closed sprint. Check = never active, reopened or shared; On track = open without a signal; "
-            "Done = delivered in the running sprint. Handled = answered without worsening (carry-over rows also "
+            "the closed sprint. On track = open without a signal; Done = delivered in the running sprint. "
+            "Board hygiene & handoff notices (grey, non-actionable) cover items without a building state, "
+            "external or cross-team handoffs, shared items, Proposed stories with active child tasks, and "
+            "reopened items. Handled = answered without worsening (carry-over rows also "
             "need a local reason in this folder); ↑ = higher severity, a new signal kind or a new sprint since "
             "the answer. Answers inherited from another report folder do not supply a carry-over reason; "
             "change or clear and re-enter the Answer to publish it."
@@ -504,7 +568,7 @@ def _footnote(dm: bool, teams: list[dict] | None = None) -> str:
             first + "Planned = in the sprint and assigned to one of the team's engineers at the end of "
             "its first day; work that becomes theirs later counts as added. Scope is set by the "
             "customer's product owner. A sprint gets credit for work items closed while on its "
-            "iteration, even after its end date. Late = a planned work item closed after its sprint end date. "
+            "iteration, even after its end date. Late = any delivered work item closed after its sprint end date. "
             "Carried over = planned work items still open on this or a later sprint at sprint end; "
             "items added mid-sprint are excluded."
         ]
@@ -547,15 +611,20 @@ def _footnote(dm: bool, teams: list[dict] | None = None) -> str:
             )
         if show_flow:
             lines.append(
-                "Where the time goes = median start-to-done time over the last 6 sprints, split using "
-                "pooled time shares into building, waiting (named states or Blocked) and other, including "
-                "hold and rework. Parts are whole percentages of that time, with the remainder in other."
+                "Where the time goes = median calendar days touched from our start to done over the last "
+                "6 sprints; percentages are shares of pooled elapsed time into building (our pre-first-test "
+                "build), waiting (named states or Blocked) and other, including hold, external gaps and rework."
             )
         if has_po:
             lines.append(
                 "PO satisfaction = product owner's 1–5 sprint rating recorded by the delivery manager "
                 "(5 Very satisfied, 4 Satisfied, 3 Mixed, 2 Dissatisfied, 1 Very dissatisfied); its arrow "
                 "compares with the most recent prior rated sprint in the last 6 sprints."
+            )
+        if teams and len(teams) > 1 and shared_roster_ids([t for t in teams if not t.get("missing")]):
+            lines.append(
+                "Some work items were credited to more than one team; do not sum delivered totals "
+                "across teams without deduplicating work item IDs."
             )
     lines.append(
         "On Hold = days the work item spent in a hold state or tagged Blocked during the "
@@ -670,6 +739,39 @@ def _actions(result: dict) -> str:
     return _tag("div", _tag("table", _tag("thead", _tag("tr", head)) + _tag("tbody", "".join(body))), "tbl")
 
 
+_NOTICE_BADGES = {
+    "no_build_state": "No build state",
+    "external_handoff_ours": "External build",
+    "external_handoff_away": "Handed off",
+    "roster_handoff": "Team handoff",
+    "shared_roster": "Shared item",
+    "proposed_with_active_kids": "Proposed parent",
+    "reopened": "Reopened",
+}
+
+
+def _notices(notices: list[dict]) -> str:
+    if not notices:
+        return ""
+    rows = [
+        [
+            _tag("span", f"#{n['id']}", "id"),
+            escape(n.get("sprint", "")),
+            _tag(
+                "span",
+                escape(_NOTICE_BADGES.get(n["kind"], n["kind"].replace("_", " ").capitalize())),
+                "chip grey",
+            ),
+            escape(n["text"]),
+        ]
+        for n in notices
+    ]
+    return _fold(
+        f"Board hygiene & handoff notices ({len(notices)})",
+        _table(["Work item", "Sprint", "Notice", "Details"], rows),
+    )
+
+
 def _dm_team(t: dict) -> str:
     """Team name and closed-sprint status (the running sprint has none), last sprint's comparison, then current sprint."""
     st = t.get("status")
@@ -688,15 +790,16 @@ def _dm_team(t: dict) -> str:
         )
         parts.append(_tag("p", message, "note"))
     else:
-        c = t["cycle"]
+        life = t.get("ours_lifetime") or t["cycle"]
+        ours_wait = life["waiting_share"] if "waiting_share" in life else t["waiting_share"]
         rows = [
             [
                 "<b>Our engineers</b>",
                 str(t["capacity"]["engineers"]),
                 str(len(t["delivered"])),
-                _days(c["median"]),
-                _days(c["p85"]),
-                _pct(t["waiting_share"]),
+                _days(life["median"]),
+                _days(life["p85"]),
+                _pct(ours_wait),
             ],
             [
                 "Rest of squad",
@@ -709,7 +812,15 @@ def _dm_team(t: dict) -> str:
         ]
         parts += [
             _table(
-                ["", "Engineers", "Work items delivered", "Cycle time median", "P85", "Waiting share"], rows
+                [
+                    "",
+                    "Engineers",
+                    "Work items delivered",
+                    "Lifetime cycle median",
+                    "Lifetime P85",
+                    "Waiting share",
+                ],
+                rows,
             ),
             _tag(
                 "p",
@@ -727,7 +838,11 @@ def _dm_team(t: dict) -> str:
             f"{len(current['held'])} On Hold · {len(current['waiting'])} waiting"
         )
         parts += [_tag("h3", "Current sprint"), _tag("p", escape(line), "meta")]
+    elif actions.get("running_pending_note"):
+        parts += [_tag("h3", "Current sprint"), _tag("p", escape(actions["running_pending_note"]), "note")]
     parts.append(_actions(actions))
+    if notices := (actions.get("notices") or t.get("notices")):
+        parts.append(_notices(notices))
     return _tag("article", "\n".join(parts), "squad")
 
 
@@ -748,7 +863,11 @@ def render_dm(sprint_name: str, teams: list[dict], generated: datetime, board: s
         ),
     ]
     body += [
-        _missing(t) if t.get("missing") and not t.get("actions", {}).get("current") else _dm_team(t)
+        _missing(t)
+        if t.get("missing")
+        and not t.get("actions", {}).get("current")
+        and not t.get("actions", {}).get("running_pending_note")
+        else _dm_team(t)
         for t in teams
     ]
     return _page(title, "\n".join([*body, _footnote(True)]), light=True)
@@ -880,14 +999,73 @@ def _load(args, client, out):
     return cfg, people, data, vac, today, teams
 
 
-def _ended(data, cfg, people, team, today) -> list[dict]:
-    return [s for s in team_sprints(data, cfg, people, team) if date.fromisoformat(s["end"]) < today]
+def _observation_bounds(
+    data: dict, cfg, today: date, explicit_today: bool, out
+) -> tuple[int | None, int | None]:
+    """Compute (obs_end, settle_bound) and emit cache monotonicity / rogue-future warnings."""
+    tz = local_tz(cfg.timezone)
+    fetched_text = (data.get("fetched") or "").strip()
+    fetch_vis_bound: int | None = None
+    obs_end: int | None = None
+    settle_bound: int | None = None
+    if fetched_text:
+        trusted_fetched_us, fetch_vis_bound, obs_end = compute_observation_bounds(
+            fetched_text, today, tz, explicit_today
+        )
+        settle_bound = min(trusted_fetched_us, obs_end)
+    elif explicit_today:
+        obs_end = to_us(day_start(today, tz))
+    hist_map = histories(data, cfg.not_delivered_reasons)
+    for item_id, h in sorted(hist_map.items()):
+        for msg in h.monotonic_warnings:
+            _warn(out, msg)
+        if fetch_vis_bound is not None and (rogue := h.rogue_future_count(fetch_vis_bound)):
+            _warn(
+                out,
+                f"work item #{item_id} has {rogue} revision{'' if rogue == 1 else 's'} "
+                "after cached fetch time; excluded",
+            )
+    return obs_end, settle_bound
 
 
-def _no_sprint(data: dict, cfg, people: list[Person], team: str) -> str:
+def _is_settled(sprint: dict, today: date, tz, settle_bound: int | None) -> bool:
+    end = date.fromisoformat(sprint["end"])
+    return end < today and (settle_bound is None or to_us(day_end(end, tz)) <= settle_bound)
+
+
+def _ended(
+    data,
+    cfg,
+    people,
+    team,
+    today,
+    *,
+    obs_end: int | None = None,
+    settle_bound: int | None = None,
+    warnings_out: list[str] | None = None,
+) -> list[dict]:
+    tz = local_tz(cfg.timezone)
+    sprints = team_sprints(data, cfg, people, team, obs_end=obs_end, today=today, warnings_out=warnings_out)
+    ended = [s for s in sprints if date.fromisoformat(s["end"]) < today]
+    settled = [s for s in ended if _is_settled(s, today, tz, settle_bound)]
+    unsettled = [s for s in ended if s not in settled]
+    if unsettled and warnings_out is not None:
+        warnings_out.append(
+            f"{team}: {unsettled[-1]['name']} ended after cached board data; "
+            "using latest settled sprint (run without --offline to fetch fresh data)"
+        )
+    return settled
+
+
+def _no_sprint(data: dict, cfg, people: list[Person], team: str, obs_end: int | None = None) -> str:
     """Why a team has no ended sprint."""
     emails = {e.lower() for p in people if p.team.lower() == team.lower() for e in p.emails}
-    if any((r["assigned"] or "").lower() in emails for r in data["revisions"]):
+    hist_map = histories(data, cfg.not_delivered_reasons)
+    if any(
+        (row["assigned"] or "").lower() in emails
+        for h in hist_map.values()
+        for _, _, row in h.visible_events(obs_end)
+    ):
         return "No ended sprint: none of the team's counted work items is on a sprint."
     n = sum(1 for p in people if p.team.lower() == team.lower() and not p.left)
     return (
@@ -896,42 +1074,104 @@ def _no_sprint(data: dict, cfg, people: list[Person], team: str) -> str:
     )
 
 
-def _pick(data, cfg, people, team_names, today, wanted) -> tuple:
-    """(report name, {team: sprint or None}); without `wanted` each team gets its last ended
-    sprint."""
-    by_team = {t: team_sprints(data, cfg, people, t) for t in team_names}
+def _pick(
+    data,
+    cfg,
+    people,
+    team_names,
+    today,
+    wanted,
+    *,
+    obs_end: int | None = None,
+    settle_bound: int | None = None,
+    warnings_out: list[str] | None = None,
+    by_team: dict[str, list[dict]] | None = None,
+) -> tuple:
+    """(report name, {team: sprint or None}); without `wanted` each team gets its last settled
+    ended sprint."""
+    tz = local_tz(cfg.timezone)
+    if by_team is None:
+        by_team = {
+            t: team_sprints(data, cfg, people, t, obs_end=obs_end, today=today, warnings_out=warnings_out)
+            for t in team_names
+        }
     if wanted:
-        if not any(s["name"] == wanted for ss in by_team.values() for s in ss):
+        matches = [s for ss in by_team.values() for s in ss if s["name"] == wanted]
+        if not matches:
+            future = [
+                s
+                for t in team_names
+                for s in team_sprints(data, cfg, people, t, obs_end=obs_end)
+                if s["name"] == wanted and date.fromisoformat(s["end"]) >= today
+            ]
+            if future:
+                raise ValueError(f"sprint '{wanted}' has not ended before {today.isoformat()}")
             raise ValueError(f"no team has a sprint named '{wanted}'")
-        if any(
-            s["name"] == wanted and date.fromisoformat(s["end"]) >= today
-            for ss in by_team.values()
-            for s in ss
-        ):
+        if any(date.fromisoformat(s["end"]) >= today for s in matches):
             raise ValueError(f"sprint '{wanted}' has not ended before {today.isoformat()}")
+        if settle_bound is not None:
+            for s in matches:
+                if to_us(day_end(date.fromisoformat(s["end"]), tz)) > settle_bound:
+                    raise ValueError(
+                        f"cached board data ends before sprint {s['name']} finished; "
+                        "run without --offline to fetch fresh data"
+                    )
         return wanted, {
             t: next((s for s in reversed(ss) if s["name"] == wanted), None) for t, ss in by_team.items()
         }
-    picked = {
-        t: next((s for s in reversed(ss) if date.fromisoformat(s["end"]) < today), None)
-        for t, ss in by_team.items()
-    }
+    picked: dict[str, dict | None] = {}
+    had_unsettled = False
+    for t, ss in by_team.items():
+        ended = [s for s in ss if date.fromisoformat(s["end"]) < today]
+        settled = [s for s in ended if _is_settled(s, today, tz, settle_bound)]
+        unsettled = [s for s in ended if s not in settled]
+        if unsettled:
+            had_unsettled = True
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"{t}: {unsettled[-1]['name']} ended after cached board data; "
+                    "using latest settled sprint (run without --offline to fetch fresh data)"
+                )
+        picked[t] = settled[-1] if settled else None
     found = [s for s in picked.values() if s]
     if not found:
+        if had_unsettled:
+            return f"Sprints ended by {today.isoformat()}", picked
         raise ValueError(f"no sprint ended before {today.isoformat()}")
     names = {s["name"] for s in found}
     name = names.pop() if len(names) == 1 else f"Sprints ended by {max(s['end'] for s in found)}"
     return name, picked
 
 
-def run_report(args, client: Client | None, out) -> int:
+def run_report(args, client: Client | None, out, explicit_today: bool = False) -> int:
     """Generate manager_ and dm_ reports: compute team results, reconcile DM answers, and attach
     scoped carry-over reasons."""
     cfg, people, data, vac, today, team_names = _load(args, client, out)
+    obs_end, settle_bound = _observation_bounds(data, cfg, today, explicit_today, out)
     if not cfg.test_states and any("first_pass" in metrics_of(cfg, team) for team in team_names):
         _warn(out, "no test states in config.json; first-time pass counts reopens only")
-    name, picked = _pick(data, cfg, people, team_names, today, args.sprint)
-    fetched = parse_ts(data["fetched"]).astimezone(local_tz(cfg.timezone)).strftime("%Y-%m-%d %H:%M")
+    sprint_warnings: list[str] = []
+    by_team = {
+        t: team_sprints(data, cfg, people, t, obs_end=obs_end, today=today, warnings_out=sprint_warnings)
+        for t in team_names
+    }
+    name, picked = _pick(
+        data,
+        cfg,
+        people,
+        team_names,
+        today,
+        args.sprint,
+        obs_end=obs_end,
+        settle_bound=settle_bound,
+        warnings_out=sprint_warnings,
+        by_team=by_team,
+    )
+    for line in sprint_warnings:
+        _warn(out, line)
+    tz = local_tz(cfg.timezone)
+    fetched_text = (data.get("fetched") or "").strip()
+    fetched = parse_ts(fetched_text).astimezone(tz).strftime("%Y-%m-%d %H:%M") if fetched_text else ""
     source_label = "cached board from" if args.offline else "fetched board at"
     print(f"data: {source_label} {fetched}", file=out)
     folder = os.path.join(args.dir, "reports", report_folder(name))
@@ -941,11 +1181,7 @@ def run_report(args, client: Client | None, out) -> int:
     loaded_warnings = len(notes.warnings)
     running = {
         team: next(
-            (
-                s
-                for s in reversed(team_sprints(data, cfg, people, team))
-                if s["start"] <= today.isoformat() <= s["end"]
-            ),
+            (s for s in reversed(by_team[team]) if s["start"] <= today.isoformat() <= s["end"]),
             None,
         )
         if not args.sprint
@@ -956,9 +1192,31 @@ def run_report(args, client: Client | None, out) -> int:
     actions = {}
     for team, sprint in picked.items():
         if sprint is not None:
-            result = team_sprint(data, cfg, people, team, sprint, notes, vac.days_off)
+            result = team_sprint(
+                data,
+                cfg,
+                people,
+                team,
+                sprint,
+                notes,
+                vac.days_off,
+                obs_end=obs_end,
+                today=today,
+                sprints=by_team[team],
+            )
         else:
-            why = f"No sprint named {name}." if args.sprint else _no_sprint(data, cfg, people, team)
+            if args.sprint:
+                why = f"No sprint named {name}."
+            elif any(
+                date.fromisoformat(s["end"]) < today and not _is_settled(s, today, tz, settle_bound)
+                for s in by_team[team]
+            ):
+                why = (
+                    "No settled sprint: ended sprint finished after cached board data "
+                    "(run without --offline to fetch fresh data)."
+                )
+            else:
+                why = _no_sprint(data, cfg, people, team, obs_end=obs_end)
             result = {
                 "team": team,
                 "missing": why,
@@ -967,7 +1225,16 @@ def run_report(args, client: Client | None, out) -> int:
                 "notes": {"note": notes.note.get(team, "")},
             }
         actions[team] = team_actions(
-            data, cfg, people, team, result if sprint else None, running[team], today, vac.days_off
+            data,
+            cfg,
+            people,
+            team,
+            result if sprint else None,
+            running[team],
+            today,
+            vac.days_off,
+            obs_end=obs_end,
+            settle_bound=settle_bound,
         )
         result["actions"] = actions[team]
         teams.append(result)
@@ -983,7 +1250,7 @@ def run_report(args, client: Client | None, out) -> int:
     }:
         if not any(date.fromisoformat(s[1]) <= d <= date.fromisoformat(s[2]) for d in vac.days):
             _warn(out, f"the calendar does not cover {s[0]} ({s[1]} to {s[2]}); leave is not counted")
-    board = parse_ts(data["fetched"]).astimezone(local_tz(cfg.timezone)).strftime("%Y-%m-%d %H:%M %Z")
+    board = parse_ts(fetched_text).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z") if fetched_text else ""
     generated = datetime.now().astimezone()
     paths, pages = [], []
     for prefix, render in (("manager", render_manager), ("dm", render_dm)):
@@ -1009,7 +1276,8 @@ def run_report(args, client: Client | None, out) -> int:
     for t in sorted((t for t in teams if not t.get("missing")), key=lambda t: t["team"]):
         lines = [f"carry-over without note: #{c['id']} {c['title']}" for c in t["carry"] if not c["reason"]]
         lines += [
-            f"worked on: #{w['id']} {w['title']} ({'delivered' if w['delivered'] else 'in progress'})"
+            f"worked on: #{w['id']} {w['title']} "
+            f"({w.get('disposition') or ('delivered' if w['delivered'] else 'in progress')})"
             for w in t["worked_items"]
         ]
         for line in lines:
@@ -1024,14 +1292,39 @@ def run_report(args, client: Client | None, out) -> int:
     return 0
 
 
-def run_person(args, client: Client | None, out) -> int:
+def run_person(args, client: Client | None, out, explicit_today: bool = False) -> int:
     cfg, people, data, vac, today, _ = _load(args, client, out)
+    obs_end, settle_bound = _observation_bounds(data, cfg, today, explicit_today, out)
     person = email_index(people).get(args.email.strip().lower())
     if person is None:
         raise ValueError(f"no one in team.csv has the email {args.email}")
+    sprint_warnings: list[str] = []
+    settled = _ended(
+        data,
+        cfg,
+        people,
+        person.team,
+        today,
+        obs_end=obs_end,
+        settle_bound=settle_bound,
+        warnings_out=sprint_warnings,
+    )
+    for line in sprint_warnings:
+        _warn(out, line)
     rows = []
-    for sprint in _ended(data, cfg, people, person.team, today)[-TREND:]:
-        r = team_sprint(data, cfg, people, person.team, sprint, Notes(), vac.days_off)
+    for sprint in settled[-TREND:]:
+        r = team_sprint(
+            data,
+            cfg,
+            people,
+            person.team,
+            sprint,
+            Notes(),
+            vac.days_off,
+            obs_end=obs_end,
+            today=today,
+            sprints=settled,
+        )
         p = next((x for x in r["people"] if x["name"] == person.name), None)
         rows.append(
             {"sprint": sprint["name"]}

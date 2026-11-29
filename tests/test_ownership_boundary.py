@@ -9,6 +9,7 @@ import time
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import get_args
 
 from ledger import cli
 from ledger.ado import CACHE_FILE, AdoError, Client, fetch
@@ -22,7 +23,16 @@ from ledger.config import (
     save_config,
     write_team,
 )
-from ledger.metrics import _BADGES, _DAY_US, _Team, shared_roster_ids, team_actions, team_sprint, team_sprints
+from ledger.metrics import (
+    _BADGES,
+    _DAY_US,
+    NoticeKind,
+    _Team,
+    shared_roster_ids,
+    team_actions,
+    team_sprint,
+    team_sprints,
+)
 from ledger.render import _NOTICE_BADGES, _no_sprint, _observation_bounds, render_dm, render_manager
 from ledger.replay import History, day_end, day_start, from_us, local_tz, to_us
 from tests.fixture import Board
@@ -2707,15 +2717,17 @@ class ProtectedTakeoverNoticesTests(unittest.TestCase):
             "ALFA notice: #1 - closed with no building-state time attributed to ALFA "
             "after continuous protected participation; delivery was not counted for ALFA."
         )
-        self.assertIn(expected_notice, cli_out)
+        notice_lines = [ln for ln in cli_out.splitlines() if ln.startswith("ALFA notice: ")]
+        self.assertEqual(notice_lines, [expected_notice])
+        self.assertNotIn("5.0 days", notice_lines[0])
         self.assertIn("ALFA worked on: #1 External takeover item (closed (not counted))", cli_out)
-        self.assertNotIn("5.0 days", expected_notice)
         self.assertNotIn("Closed without credit", mgr_html)
         mgr_body = mgr_html.split("</style>", 1)[1]
         self.assertNotIn("#1", mgr_body)
         self.assertNotIn("External takeover item", mgr_body)
         self.assertIn("Closed without credit", dm_html)
         self.assertIn("5.0 days", dm_html)
+        self.assertIn("protected-state takeovers without team building-state time", dm_html)
         self.assertNotIn("#1", notes_md)
 
         # 2. Branch 2 (zero build): EXT protected 60d or unassigned protected 60d -> MAYA In Review 5d -> Closed.
@@ -3373,15 +3385,41 @@ class ProtectedTakeoverNoticesTests(unittest.TestCase):
             b_run, fetched="2026-11-19T12:00:00Z", today="2026-11-19"
         )
         self.assertEqual(code, 0, cli_out)
-        self.assertIn(
+        expected_run_notice = (
             "ALFA notice: #2 - continuous protected participation with no building-state time "
-            "attributed to ALFA; check whether the board state reflects actual work.",
-            cli_out,
+            "attributed to ALFA; check whether the board state reflects actual work."
         )
-        self.assertNotIn("Running takeover", next(ln for ln in cli_out.splitlines() if "ALFA notice:" in ln))
+        run_notice_lines = [ln for ln in cli_out.splitlines() if ln.startswith("ALFA notice: ")]
+        self.assertEqual(run_notice_lines, [expected_run_notice])
+        self.assertNotIn("Running takeover", run_notice_lines[0])
+        self.assertNotIn("2.6 days", run_notice_lines[0])
         self.assertIn("No team build time", dm_html)
+        self.assertIn(
+            "has 2.6 days of continuous protected participation (last observed state: In Review) "
+            "with no building-state time attributed to ALFA; check whether the board state reflects actual work.",
+            dm_html,
+        )
         self.assertNotIn("No team build time", mgr_html)
+        mgr_body = mgr_html.split("</style>", 1)[1]
+        self.assertNotIn("#2", mgr_body)
+        self.assertNotIn("Running takeover", mgr_body)
         self.assertNotIn("#2", notes_md)
+        # Direct team_actions() isolation: #2 must not enter rows or current["waiting"].
+        closed_run, _ = run_s29(b_run)
+        act_run = team_actions(
+            b_run.cache(fetched="2026-11-19T12:00:00Z"),
+            spec_config(),
+            PEOPLE,
+            "ALFA",
+            closed_run,
+            b_run.sprints[1],
+            date(2026, 11, 19),
+            {},
+            obs_end=to_us(datetime(2026, 11, 19, 12, 0, tzinfo=UTC)),
+        )
+        self.assertNotIn(2, [r["id"] for r in act_run["rows"]])
+        self.assertNotIn(2, act_run["current"]["waiting"])
+        self.assertEqual([(n["id"], n["kind"]) for n in act_run["notices"]], [(2, "protected_without_build")])
 
         # Moving #2 to Active (positive duration) clears protected_without_build.
         b_run.items[1].at("2026-11-18 09:00", state="Active", assigned=MAYA)
@@ -3389,7 +3427,7 @@ class ProtectedTakeoverNoticesTests(unittest.TestCase):
             b_run, fetched="2026-11-19T12:00:00Z", today="2026-11-19"
         )
         self.assertEqual(code2, 0, cli_out2)
-        self.assertNotIn("ALFA notice: #2", cli_out2)
+        self.assertEqual([ln for ln in cli_out2.splitlines() if ln.startswith("ALFA notice: ")], [])
         self.assertNotIn("No team build time", dm_html2)
 
         # 2. Stale offline cache (both sides of clamped now_us = min(day_start(today, tz), settle_bound)).
@@ -3413,12 +3451,13 @@ class ProtectedTakeoverNoticesTests(unittest.TestCase):
         )
         code_s1, out_s1, _, _, _ = self._run_cli(b_stale, fetched="2026-11-18T12:00:00Z", today="2026-11-25")
         self.assertEqual(code_s1, 0, out_s1)
-        self.assertIn("ALFA notice: #2 - continuous protected participation", out_s1)
-        self.assertNotIn("ALFA notice: #3", out_s1)
+        self.assertEqual(
+            [ln for ln in out_s1.splitlines() if ln.startswith("ALFA notice: ")], [expected_run_notice]
+        )
         # Stale fetch predating S30 start (now_us <= s0) -> neither fires.
         code_s2, out_s2, _, _, _ = self._run_cli(b_stale, fetched="2026-11-15T12:00:00Z", today="2026-11-25")
         self.assertEqual(code_s2, 0, out_s2)
-        self.assertNotIn("ALFA notice:", out_s2)
+        self.assertEqual([ln for ln in out_s2.splitlines() if ln.startswith("ALFA notice: ")], [])
 
         # 3. Day 0 (now_us == s0), named --sprint, and already-delivered reopened item -> none fires.
         b_neg = spec_board().sprint("S30", "2026-11-16", "2026-11-27", path=S30_PATH)
@@ -3448,18 +3487,19 @@ class ProtectedTakeoverNoticesTests(unittest.TestCase):
         # Day 0: today == S30 start
         c_d0, out_d0, _, _, _ = self._run_cli(b_neg, fetched="2026-11-19T12:00:00Z", today="2026-11-16")
         self.assertEqual(c_d0, 0, out_d0)
-        self.assertNotIn("ALFA notice:", out_d0)
+        self.assertEqual([ln for ln in out_d0.splitlines() if ln.startswith("ALFA notice: ")], [])
         # Named --sprint S29 suppresses running sprint
         c_sp, out_sp, _, _, _ = self._run_cli(
             b_neg, fetched="2026-11-19T12:00:00Z", today="2026-11-19", extra_args=["--sprint", "S29"]
         )
         self.assertEqual(c_sp, 0, out_sp)
-        self.assertNotIn("ALFA notice:", out_sp)
+        self.assertEqual([ln for ln in out_sp.splitlines() if ln.startswith("ALFA notice: ")], [])
         # Normal running day: #2 fires, already-delivered #3 does NOT fire.
         c_ok, out_ok, _, _, _ = self._run_cli(b_neg, fetched="2026-11-19T12:00:00Z", today="2026-11-19")
         self.assertEqual(c_ok, 0, out_ok)
-        self.assertIn("ALFA notice: #2 - continuous protected participation", out_ok)
-        self.assertNotIn("ALFA notice: #3", out_ok)
+        self.assertEqual(
+            [ln for ln in out_ok.splitlines() if ln.startswith("ALFA notice: ")], [expected_run_notice]
+        )
 
         # 4. Team missing its closed sprint alongside reportable ALFA still prints running BETA notice.
         b_miss = (
@@ -3483,10 +3523,12 @@ class ProtectedTakeoverNoticesTests(unittest.TestCase):
         )
         self.assertEqual(c_miss, 0, out_miss)
         self.assertIn("BETA: ", out_miss)
-        self.assertIn(
-            "BETA notice: #3 - continuous protected participation with no building-state time "
-            "attributed to BETA; check whether the board state reflects actual work.",
-            out_miss,
+        self.assertEqual(
+            [ln for ln in out_miss.splitlines() if ln.startswith("BETA notice: ")],
+            [
+                "BETA notice: #3 - continuous protected participation with no building-state time "
+                "attributed to BETA; check whether the board state reflects actual work."
+            ],
         )
         self.assertIn("No team build time", dm_miss)
 
@@ -3514,6 +3556,292 @@ class ProtectedTakeoverNoticesTests(unittest.TestCase):
         self.assertIn("Maya Brook action: foo (in progress)", worked_lines[0])
         self.assertFalse(worked_lines[0].startswith("ALFA action: "))
         self.assertTrue(any("#1" in ln and "Carry-over" in ln for ln in action_lines), action_lines)
+
+    def test_t7_guards_exhaustiveness_and_edge_cases(self):
+        po_a = "po-a@c"
+
+        # 1. Exhaustiveness check: every NoticeKind has a badge in _NOTICE_BADGES.
+        self.assertEqual(set(_NOTICE_BADGES), set(get_args(NoticeKind)))
+
+        # 2. our_build_us == 0 guard isolation (closed & running):
+        #    MAYA Active 1d -> EXT Active 5d (EXT owns) -> MAYA In Review 2d -> Closed / open on S30.
+        b_build = spec_board().sprint("S30", "2026-11-16", "2026-11-27", path=S30_PATH)
+        (
+            b_build.item(1)
+            .at("2026-10-01 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-10-02 09:00", assigned=EXT, state="Active")
+            .at("2026-10-07 09:00", state="In Review", assigned=EXT)
+            .at("2026-11-04 09:00", state="In Review", assigned=MAYA)
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        (
+            b_build.item(2)
+            .at("2026-10-01 09:00", iteration=S30_PATH, assigned=MAYA, state="Active")
+            .at("2026-10-02 09:00", assigned=EXT, state="Active")
+            .at("2026-10-07 09:00", state="In Review", assigned=EXT)
+            .at("2026-11-16 09:00", state="In Review", assigned=MAYA)
+        )
+        res_b, t_b = run_s29(b_build)
+        ev1 = t_b.hist[1].first_delivered_event(OBS_END_S29)
+        self.assertIsNotNone(ev1)
+        assert ev1 is not None
+        self.assertFalse(t_b.owned_delivered(t_b.hist[1]))
+        self.assertGreater(t_b.totals(t_b.hist[1], ev1.t_eff).our_build_us, 0)
+        self.assertEqual([n for n in res_b["notices"] if n["kind"] == "closed_without_credit"], [])
+        now_s30 = to_us(datetime(2026, 11, 19, 0, 0, tzinfo=UTC))
+        act_b = team_actions(
+            b_build.cache(fetched="2026-11-19T12:00:00Z"),
+            spec_config(),
+            PEOPLE,
+            "ALFA",
+            res_b,
+            b_build.sprints[1],
+            date(2026, 11, 19),
+            {},
+            obs_end=to_us(datetime(2026, 11, 19, 12, 0, tzinfo=UTC)),
+        )
+        t_b_run = _Team(
+            b_build.cache(fetched="2026-11-19T12:00:00Z"), spec_config(), PEOPLE, "ALFA", obs_end=now_s30
+        )
+        self.assertFalse(t_b_run.ours_open(t_b_run.hist[2], now_s30))
+        self.assertGreater(t_b_run.totals(t_b_run.hist[2], now_s30).our_build_us, 0)
+        self.assertEqual([n for n in act_b["notices"] if n["kind"] == "protected_without_build"], [])
+
+        # 3. Uncounted item type (standalone Task on stories-counting ALFA) & wrong sprint path negative guards.
+        b_neg = spec_board().sprint("S30", "2026-11-16", "2026-11-27", path=S30_PATH)
+        # Standalone Tasks (uncounted by ALFA stories)
+        (
+            b_neg.item(1, "Task")
+            .at("2026-10-01 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+            .at("2026-11-04 09:00", state="In Review", assigned=MAYA)
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        (
+            b_neg.item(2, "Task")
+            .at("2026-10-01 09:00", iteration=S30_PATH, assigned=EXT, state="Active")
+            .at("2026-11-16 09:00", state="In Review", assigned=MAYA)
+        )
+        # Wrong sprint path: S30 Story closed during S29; Backlog Story open during running S30.
+        (
+            b_neg.item(3)
+            .at("2026-10-01 09:00", iteration=S30_PATH, assigned=EXT, state="Active")
+            .at("2026-11-04 09:00", state="In Review", assigned=MAYA)
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        (
+            b_neg.item(4)
+            .at("2026-10-01 09:00", iteration="Proj\\Backlog", assigned=EXT, state="Active")
+            .at("2026-11-16 09:00", state="In Review", assigned=MAYA)
+        )
+        r_neg, _ = run_s29(b_neg)
+        self.assertEqual([n for n in r_neg["notices"] if n["kind"] == "closed_without_credit"], [])
+        act_neg = team_actions(
+            b_neg.cache(fetched="2026-11-19T12:00:00Z"),
+            spec_config(),
+            PEOPLE,
+            "ALFA",
+            r_neg,
+            b_neg.sprints[1],
+            date(2026, 11, 19),
+            {},
+            obs_end=to_us(datetime(2026, 11, 19, 12, 0, tzinfo=UTC)),
+        )
+        self.assertEqual([n for n in act_neg["notices"] if n["kind"] == "protected_without_build"], [])
+
+        # 4. tasks-counting team positive check (both closed & running).
+        task_cfg = spec_config(alfa_count="tasks")
+        r_task, _ = run_s29(b_neg, cfg=task_cfg)
+        self.assertEqual([(n["id"], n["kind"]) for n in r_task["notices"]], [(1, "closed_without_credit")])
+        act_task = team_actions(
+            b_neg.cache(fetched="2026-11-19T12:00:00Z"),
+            task_cfg,
+            PEOPLE,
+            "ALFA",
+            r_task,
+            b_neg.sprints[1],
+            date(2026, 11, 19),
+            {},
+            obs_end=to_us(datetime(2026, 11, 19, 12, 0, tzinfo=UTC)),
+        )
+        self.assertEqual(
+            [n["id"] for n in act_task["notices"] if n["kind"] == "protected_without_build"], [2]
+        )
+
+        # 5. Blank/whitespace state + Blocked tag -> falls back cleanly to "a protected state (Blocked)".
+        for blank_state in ("", "   "):
+            with self.subTest(blank_state=repr(blank_state)):
+                b_blk = spec_board()
+                (
+                    b_blk.item(1)
+                    .at("2026-10-01 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+                    .at(
+                        "2026-11-04 09:00",
+                        state=blank_state,
+                        category="InProgress",
+                        tags=["Blocked"],
+                        assigned=MAYA,
+                    )
+                    .at("2026-11-06 09:00", state="Closed", tags=[])
+                )
+                r_blk, _ = run_s29(b_blk)
+                self.assertEqual(
+                    [(n["id"], n["kind"]) for n in r_blk["notices"]], [(1, "closed_without_credit")]
+                )
+                self.assertIn(
+                    "last observed state: a protected state (Blocked))", r_blk["notices"][0]["text"]
+                )
+                self.assertNotIn("  ", r_blk["notices"][0]["text"])
+
+        # 6. Blank title at t1 falls through to obs_end-visible non-empty title without leaking >= obs_end.
+        obs_late = to_us(datetime(2026, 11, 20, 0, 0, tzinfo=UTC))
+        b_blank_t = spec_board()
+        # #1: blank title at t1, visible title at ev.t_eff (< obs_end), future invisible title (>= obs_end).
+        (
+            b_blank_t.item(1, title="")
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+            .at("2026-11-15 09:00", state="In Review", assigned=MAYA)
+            .at("2026-11-17 09:00", state="Closed")
+            .at("2026-11-22 09:00", state="Closed")
+        )
+        # #2: blank title at t1, no delivery, visible title before obs_end, future invisible title (>= obs_end).
+        (
+            b_blank_t.item(2, title="")
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-11-16 09:00", state="Active")
+            .at("2026-11-22 09:00", state="Active")
+        )
+        data_bt = b_blank_t.cache(fetched="2026-11-25T00:00:00Z")
+        for r in data_bt["revisions"]:
+            if r["id"] == 1 and r["rev"] == 3:
+                r["title"] = "Visible Close Title"
+            if r["id"] == 1 and r["rev"] == 4:
+                r["title"] = "Invisible Future Close"
+            if r["id"] == 2 and r["rev"] == 2:
+                r["title"] = "Visible Before Obs"
+            if r["id"] == 2 and r["rev"] == 3:
+                r["title"] = "Invisible Future Open"
+        res_bt = team_sprint(
+            data_bt, spec_config(), PEOPLE, "ALFA", b_blank_t.sprints[0], Notes(), {}, obs_end=obs_late
+        )
+        by_w = {w["id"]: w["title"] for w in res_bt["worked_items"]}
+        self.assertEqual(by_w[1], "Visible Close Title")
+        self.assertEqual(by_w[2], "Visible Before Obs")
+
+        # 7. Multi-child labels (Subcase 2a & 2b) + source == "child" cleared ("") & reassigned-to-ours (MAYA).
+        b_mc = spec_board()
+        # Subcase 2a: In Review Story with two open our children in different states (Active & In QA).
+        (
+            b_mc.item(1)
+            .at("2026-10-01 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+            .at("2026-11-04 09:00", state="In Review", assigned=po_a)
+            .at("2026-11-06 09:00", state="Closed", assigned=po_a)
+        )
+        (
+            b_mc.item(2, "Task", parent=1)
+            .at("2026-11-04 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        (
+            b_mc.item(3, "Task", parent=1)
+            .at("2026-11-04 09:00", iteration=S29_PATH, assigned=MAYA, state="In QA")
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        # Subcase 2b: Active Story with two open our protected children in different states (In Review & In QA).
+        (
+            b_mc.item(4)
+            .at("2026-10-01 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+            .at("2026-11-04 09:00", state="Active", assigned=po_a)
+            .at("2026-11-06 09:00", state="Closed", assigned=po_a)
+        )
+        (
+            b_mc.item(5, "Task", parent=4)
+            .at("2026-11-04 09:00", iteration=S29_PATH, assigned=MAYA, state="In Review")
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        (
+            b_mc.item(6, "Task", parent=4)
+            .at("2026-11-04 09:00", iteration=S29_PATH, assigned=MAYA, state="In QA")
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        # source == "child" cleared ("") and reassigned-to-ours (MAYA) on closing rev -> both fire.
+        for idx, close_who in ((10, ""), (12, MAYA)):
+            (
+                b_mc.item(idx)
+                .at("2026-10-01 09:00", iteration=S29_PATH, assigned=EXT, state="Active")
+                .at("2026-11-04 09:00", state="In Review", assigned=po_a)
+                .at("2026-11-06 09:00", state="Closed", assigned=close_who)
+            )
+            (
+                b_mc.item(idx + 1, "Task", parent=idx)
+                .at("2026-11-04 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+                .at("2026-11-06 09:00", state="Closed")
+            )
+        r_mc, _ = run_s29(b_mc)
+        mc_by_id = {n["id"]: n["text"] for n in r_mc["notices"] if n["kind"] == "closed_without_credit"}
+        self.assertEqual(set(mc_by_id), {1, 4, 10, 12})
+        self.assertIn("last observed state: In Review (child tasks))", mc_by_id[1])
+        self.assertIn("last observed state: a protected child state)", mc_by_id[4])
+
+        # 8. notes.md --offline rerun stability with coexisting Carry-over + closed_without_credit notice.
+        b_co = spec_board()
+        (
+            b_co.item(1, title="Carryover with late takeover")
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="New")
+            .at("2026-11-14 09:00", state="Active", assigned=EXT)
+            .at("2026-11-15 09:00", state="In Review", assigned=MAYA)
+            .at("2026-11-17 09:00", state="Closed")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vac = root / "vac.xlsx"
+            rows = calendar_rows()
+            rows[4] = {4: "Maya Brook", 3: "Alfa"}
+            del rows[5]
+            build_workbook(str(vac), rows, ["G2:AJ2", "AK2:BO2"])
+            c = spec_config()
+            c.vacations = str(vac)
+            save_config(tmp, c)
+            write_team(str(root / "team.csv"), [PEOPLE[0]])
+            (root / "cache").mkdir()
+            (root / CACHE_FILE).write_text(
+                json.dumps(b_co.cache(fetched="2026-11-19T00:00:00Z")), encoding="utf-8"
+            )
+            args = ["--dir", tmp, "report", "--offline", "--today", "2026-11-19"]
+            out1 = io.StringIO()
+            self.assertEqual(cli.main(args, out=out1), 0, out1.getvalue())
+            rf = next((root / "reports").glob("*"))
+            n_path = rf / "notes.md"
+            raw_notes = n_path.read_text(encoding="utf-8")
+            self.assertIn("| Maya Brook | #1 Carryover with late takeover |", raw_notes)
+            self.assertNotIn("closed_without_credit", raw_notes)
+            # Answer the Carry-over row in notes.md and run --offline twice.
+            answered_notes = raw_notes.replace("|  |  |", "| Waiting on vendor API |  |", 1)
+            self.assertNotEqual(answered_notes, raw_notes)
+            n_path.write_text(answered_notes, encoding="utf-8")
+            out2 = io.StringIO()
+            self.assertEqual(cli.main(args, out=out2), 0, out2.getvalue())
+            out3 = io.StringIO()
+            self.assertEqual(cli.main(args, out=out3), 0, out3.getvalue())
+            # Zero worsening ↑, zero ALFA action for #1 (Handled), notice still prints, no notice row in notes.md.
+            for out_txt in (out2.getvalue(), out3.getvalue()):
+                self.assertNotIn("↑", out_txt)
+                self.assertEqual(
+                    [ln for ln in out_txt.splitlines() if ln.startswith("ALFA action: ") and "#1" in ln], []
+                )
+                self.assertEqual(
+                    [ln for ln in out_txt.splitlines() if ln.startswith("ALFA notice: ")],
+                    [
+                        "ALFA notice: #1 - closed with no building-state time attributed to ALFA "
+                        "after continuous protected participation; delivery was not counted for ALFA."
+                    ],
+                )
+            final_notes = n_path.read_text(encoding="utf-8")
+            self.assertNotIn("closed_without_credit", final_notes)
+            self.assertNotIn("Closed without credit", final_notes)
+            self.assertEqual(final_notes.count("| Maya Brook | #1 Carryover with late takeover |"), 1)
+            dm_final = (rf / "dm_2026-11-19.html").read_text(encoding="utf-8")
+            self.assertIn("Handled", dm_final)
+            self.assertIn("Closed without credit", dm_final)
 
 
 if __name__ == "__main__":

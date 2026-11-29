@@ -1459,60 +1459,98 @@ class _Team:
     def _state_label(self, row: dict, *, active_fallback: bool = False) -> str:
         raw = row["state"] or ""
         low = raw.lower()
-        w, ho, te = self._wait_set, self._hold_set, self._test_set
-        leaked = any(
-            any(e.lower() in low for e in p.emails if e)
-            or (bool(p.name) and bool(re.search(rf"(?<!\w){re.escape(p.name.lower())}(?!\w)", low)))
-            for p in self.people
+        named = raw in self._wait_set or raw in self._hold_set or raw in self._test_set
+        blocked = not named and "blocked" in norm_tags(row)
+        leaked = any(e in low for e in self.all_roster_emails) or any(
+            p.name and re.search(rf"(?<!\w){re.escape(p.name.lower())}(?!\w)", low) for p in self.people
         )
-        if leaked:
-            safe = (
-                "an active state"
-                if active_fallback and not is_protected(row, w, ho, te)
-                else "a protected state"
-            )
+        if leaked or not raw.strip():
+            safe = "an active state" if active_fallback and not (named or blocked) else "a protected state"
         else:
             safe = raw
-        if raw in w or raw in ho or raw in te:
-            return safe
-        return f"{safe} (Blocked)" if "blocked" in norm_tags(row) else safe
+        return f"{safe} (Blocked)" if blocked else safe
 
-    def _trailing_our_prot_us(self, h: History, boundary_us: int) -> tuple[int, _Interval | None]:
+    def _trailing_our_prot_us(self, h: History, boundary_us: int) -> int:
         g = self.grid(h)
-        if not g.ivs:
-            return 0, None
+        if not g.ivs or boundary_us <= g.pts[0] or boundary_us > g.pts[-1]:
+            return 0
+        # Probe boundary_us - 1 to capture the last positive-duration interval even with same-timestamp revisions.
         idx = bisect_right(g.pts, boundary_us - 1) - 1
-        if idx < 0 or idx >= len(g.ivs) or g.ivs[idx].hi <= boundary_us - 1:
-            return 0, None
-        last_iv = g.ivs[idx]
-        if last_iv.is_closed or not last_iv.person_p_emails:
-            return 0, None
-        total_us = 0
-        for j in range(idx, -1, -1):
-            iv = g.ivs[j]
-            if iv.is_closed or not iv.person_p_emails:
+        if g.ivs[idx].is_closed or not g.ivs[idx].person_p_emails:
+            return 0
+        start = g.ivs[idx].lo
+        for j in range(idx - 1, -1, -1):
+            if g.ivs[j].is_closed or not g.ivs[j].person_p_emails:
                 break
-            total_us += (min(iv.hi, boundary_us) if j == idx else iv.hi) - iv.lo
-        return total_us, last_iv
+            start = g.ivs[j].lo
+        return boundary_us - start
 
-    def _protected_source_and_phrase(self, h: History, boundary_us: int) -> tuple[str, str]:
-        r = h.state_before(boundary_us, self.obs_end)
+    def _protected_source_and_phrase(
+        self, h: History, boundary_us: int
+    ) -> tuple[Literal["parent", "child"], str]:
+        if (r := h.state_before(boundary_us, self.obs_end)) is None:
+            return "parent", "a protected state"
         w, ho, te = self._wait_set, self._hold_set, self._test_set
         open_kids = [kr for _, kr in self.kids_before(h, boundary_us) if not is_closed(kr)]
-        if r is not None and is_protected(r, w, ho, te):
+        if is_protected(r, w, ho, te):
             qual = [kr for kr in open_kids if is_protected(kr, w, ho, te) or is_active(kr)]
             if not qual:
                 return "parent", self._state_label(r)
-            ours_kids = [kr for kr in qual if _norm_email(kr["assigned"]) in self.emails]
-            labels = sorted({self._state_label(kr, active_fallback=True) for kr in ours_kids})
+            labels = {
+                self._state_label(kr, active_fallback=True)
+                for kr in qual
+                if _norm_email(kr["assigned"]) in self.emails
+            }
             p_lbl = self._state_label(r)
-            return "child", f"{p_lbl} (child: {labels[0]})" if len(labels) == 1 else f"{p_lbl} (child tasks)"
-        if r is not None and is_building_state(r, w, ho, te):
-            prot_kids = [kr for kr in open_kids if is_protected(kr, w, ho, te)]
-            ours_kids = [kr for kr in prot_kids if _norm_email(kr["assigned"]) in self.emails]
-            labels = sorted({self._state_label(kr) for kr in ours_kids})
-            return "child", f"{labels[0]} (child task)" if len(labels) == 1 else "a protected child state"
+            return (
+                "child",
+                f"{p_lbl} (child: {next(iter(labels))})" if len(labels) == 1 else f"{p_lbl} (child tasks)",
+            )
+        if is_building_state(r, w, ho, te):
+            labels = {
+                self._state_label(kr)
+                for kr in open_kids
+                if is_protected(kr, w, ho, te) and _norm_email(kr["assigned"]) in self.emails
+            }
+            return (
+                "child",
+                f"{next(iter(labels))} (child task)" if len(labels) == 1 else "a protected child state",
+            )
         return "parent", "a protected state"
+
+    def protected_takeover_text(self, h: History, boundary_us: int, ev: Event | None = None) -> str | None:
+        if (
+            self.totals(h, boundary_us).our_build_us != 0
+            or (prot_us := self._trailing_our_prot_us(h, boundary_us)) < _DAY_US
+            or any(
+                self.peer(o).owned_delivered(h) if ev is not None else self.peer(o).ours_open(h, boundary_us)
+                for o in self._other_teams
+            )
+        ):
+            return None
+        source, state_phrase = self._protected_source_and_phrase(h, boundary_us)
+        if ev is None:
+            return (
+                f"#{h.id} has {_fmt_build_days(prot_us)} of continuous protected participation "
+                f"(last observed state: {state_phrase}) with no building-state time attributed to "
+                f"{self.team}; check whether the board state reflects actual work."
+            )
+        ev_email = _norm_email(ev.row["assigned"])
+        if source == "parent":
+            consistent = ev_email == "" or ev_email in self.emails
+        else:
+            # Use _prev_parent_row (not state_before) to detect reassignment on the closing rev even at identical timestamps.
+            prev_rev = _prev_parent_row(h, ev.rev)
+            prev_email = _norm_email(prev_rev["assigned"]) if prev_rev is not None else ""
+            consistent = ev_email == "" or ev_email in self.emails or ev_email == prev_email
+        if not consistent:
+            return None
+        return (
+            f"#{h.id} was closed with no building-state time attributed to {self.team} "
+            f"after {_fmt_build_days(prot_us)} of continuous protected participation "
+            f"(last observed state: {state_phrase}); "
+            f"delivery was not counted for {self.team}."
+        )
 
     def has_proposed_active_kids(self, h: History, path: str, boundary_us: int) -> dict | None:
         if self.count == "tasks":
@@ -1607,20 +1645,25 @@ class _Team:
             h = self.hist[i]
             ev = h.first_delivered_event(self.obs_end)
             if i not in deliv_set:
-                if (
-                    ev is not None
+                deliv_ev = (
+                    ev
+                    if ev is not None
                     and ev.t_eff >= s0
                     and ev.row["iteration"] == path
                     and self.is_counted_at_event(h, ev)
                     and not self.owned_delivered(h)
-                    and (i in planned_set or self.totals(h, ev.t_eff).our_build_us > 0)
+                    else None
+                )
+                if (
+                    deliv_ev is not None
+                    and (i in planned_set or self.totals(h, deliv_ev.t_eff).our_build_us > 0)
                     and (
                         i in planned_set
                         or (g := self.grid(h)).ours_at_tick(s0 - 1)
-                        or any(iv.ours for iv in g.span_ivs(s0, ev.t_eff))
+                        or any(iv.ours for iv in g.span_ivs(s0, deliv_ev.t_eff))
                     )
                 ):
-                    emit_handoff(i, h, ev.t_eff, delivered=True, ev=ev)
+                    emit_handoff(i, h, deliv_ev.t_eff, delivered=True, ev=deliv_ev)
                 elif not self.ours_open(h, t1) and (i in planned_set or self.totals(h, t1).our_build_us > 0):
                     g = self.grid(h)
                     prev_iv = g.interval_at_tick(s0 - 1)
@@ -1642,34 +1685,10 @@ class _Team:
                                 t1 if (row1 is not None and not is_closed(row1)) else min(t1, flip_iv.lo + 1)
                             )
                             emit_handoff(i, h, probe, delivered=False)
-                if (
-                    ev is not None
-                    and ev.t_eff >= s0
-                    and ev.row["iteration"] == path
-                    and self.is_counted_at_event(h, ev)
-                    and not self.owned_delivered(h)
-                    and self.totals(h, ev.t_eff).our_build_us == 0
-                    and not any(self.peer(o).owned_delivered(h) for o in self._other_teams)
+                if deliv_ev is not None and (
+                    text := self.protected_takeover_text(h, deliv_ev.t_eff, deliv_ev)
                 ):
-                    prot_us, prev_iv = self._trailing_our_prot_us(h, ev.t_eff)
-                    if prev_iv is not None and prot_us >= _DAY_US:
-                        source, state_phrase = self._protected_source_and_phrase(h, ev.t_eff)
-                        ev_email = _norm_email(ev.row["assigned"])
-                        if source == "parent":
-                            consistent = ev_email == "" or ev_email in self.emails
-                        else:
-                            prev_rev = _prev_parent_row(h, ev.rev)
-                            prev_email = _norm_email(prev_rev["assigned"]) if prev_rev is not None else ""
-                            consistent = ev_email == "" or ev_email in self.emails or ev_email == prev_email
-                        if consistent:
-                            emit(
-                                "closed_without_credit",
-                                i,
-                                f"#{i} was closed with no building-state time attributed to {self.team} "
-                                f"after {_fmt_build_days(prot_us)} of continuous protected participation "
-                                f"(last observed state: {state_phrase}); "
-                                f"delivery was not counted for {self.team}.",
-                            )
+                    emit("closed_without_credit", i, text)
 
             if (row1 := self.has_proposed_active_kids(h, path, t1)) is not None:
                 emit(
@@ -2032,18 +2051,6 @@ def team_sprint(
         ):
             stale[i] = (row["state"], _workdays_after(since, end))
 
-    def title_at(i: int) -> str:
-        h = t.hist[i]
-        if i in deliv_set and (ev := h.first_delivered_event(t.obs_end)) is not None:
-            return ev[2]["title"] or ""
-        if (row1 := h.state_before(t1, t.obs_end)) is not None:
-            return row1["title"] or ""
-        if (ev := h.first_delivered_event(t.obs_end)) is not None:
-            return ev.row["title"] or ""
-        if (last_vis := h.state_before(t.obs_end, t.obs_end)) is not None:
-            return last_vis["title"] or ""
-        return ""
-
     planned_set, added_set, late_set = set(f["planned"]), set(f["added"]), set(f["late"])
     delivered_items = []
     for i in f["delivered"]:
@@ -2063,7 +2070,7 @@ def team_sprint(
         delivered_items.append(
             {
                 "id": i,
-                "title": title_at(i),
+                "title": ev.row["title"] or "",
                 "planned": i in planned_set,
                 "origin": origin,
                 "late": i in late_set,
@@ -2102,9 +2109,14 @@ def team_sprint(
             disp = "closed (not counted)"
         else:
             disp = "reviewed"
-        worked_items.append(
-            {"id": i, "title": title_at(i), "delivered": disp == "delivered", "disposition": disp}
+        title = (
+            (ev.row["title"] if i in deliv_set and ev is not None else None)
+            or (row1["title"] if row1 is not None else None)
+            or (ev.row["title"] if ev is not None else None)
+            or (lv["title"] if (lv := h.state_before(t.obs_end, t.obs_end)) is not None else None)
+            or ""
         )
+        worked_items.append({"id": i, "title": title, "delivered": disp == "delivered", "disposition": disp})
     worked_items.sort(key=lambda w: (w["disposition"] != "delivered", w["id"]))
 
     current_po, hist_po = _by_team(notes.po_satisfaction, team, None), _by_team(notes.po_history, team, {})
@@ -2253,23 +2265,10 @@ def _running(
             row["iteration"] == sprint["path"]
             and t.is_counted_at(h, now_us)
             and not t.ours_open(h, now_us)
-            and t.totals(h, now_us).our_build_us == 0
             and h.first_delivered_event(now_us) is None
-            and not any(t.peer(o).ours_open(h, now_us) for o in t._other_teams)
+            and (text := t.protected_takeover_text(h, now_us))
         ):
-            prot_us, cur_iv = t._trailing_our_prot_us(h, now_us)
-            if cur_iv is not None and prot_us >= _DAY_US:
-                _, state_phrase = t._protected_source_and_phrase(h, now_us)
-                running_notices.append(
-                    _notice(
-                        "protected_without_build",
-                        i,
-                        sprint,
-                        f"#{i} has {_fmt_build_days(prot_us)} of continuous protected participation "
-                        f"(last observed state: {state_phrase}) with no building-state time attributed to "
-                        f"{t.team}; check whether the board state reflects actual work.",
-                    )
-                )
+            running_notices.append(_notice("protected_without_build", i, sprint, text))
         if not (t.is_counted_at(h, now_us) and t.ours_open(h, now_us)):
             continue
         opened.append(h)

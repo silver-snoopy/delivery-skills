@@ -35,6 +35,7 @@ from ledger.metrics import (
     WAIT_FLAG_DAYS,
     WAIT_RED_DAYS,
     WIP_FLAG,
+    NoticeKind,
     histories,
     shared_roster_ids,
     team_actions,
@@ -600,8 +601,9 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             f"no sprint participation; Too much WIP = over {WIP_FLAG} in progress; Nothing delivered = no delivery in "
             "the closed sprint. On track = open without a signal; Done = delivered in the running sprint. "
             "Board hygiene & handoff notices (grey, non-actionable) cover items without a building state, "
-            "external or cross-team handoffs, shared items, Proposed stories with active child tasks, and "
-            "reopened items. Handled = answered without worsening (carry-over rows also "
+            "external or cross-team handoffs, shared items, Proposed stories with active child tasks, "
+            "reopened items, and protected-state takeovers without team building-state time. "
+            "Handled = answered without worsening (carry-over rows also "
             "need a local reason in this folder); ↑ = higher severity, a new signal kind or a new sprint since "
             "the answer. Answers inherited from another report folder do not supply a carry-over reason; "
             "change or clear and re-enter the Answer to publish it."
@@ -804,7 +806,7 @@ def _actions(result: dict) -> str:
     return _tag("div", _tag("table", _tag("thead", _tag("tr", head)) + _tag("tbody", "".join(body))), "tbl")
 
 
-_NOTICE_BADGES = {
+_NOTICE_BADGES: dict[NoticeKind, str] = {
     "no_build_state": "No build state",
     "external_handoff_ours": "External build",
     "external_handoff_away": "Handed off",
@@ -814,6 +816,16 @@ _NOTICE_BADGES = {
     "reopened": "Reopened",
     "closed_without_credit": "Closed without credit",
     "protected_without_build": "No team build time",
+}
+_CLI_NOTICE_TEXT: dict[NoticeKind, str] = {
+    "closed_without_credit": (
+        "closed with no building-state time attributed to {team} "
+        "after continuous protected participation; delivery was not counted for {team}."
+    ),
+    "protected_without_build": (
+        "continuous protected participation with no building-state time attributed to {team}; "
+        "check whether the board state reflects actual work."
+    ),
 }
 
 
@@ -1398,20 +1410,8 @@ def run_report(args, client: Client | None, out, explicit_today: bool = False) -
             print(f"{t['team']} {' '.join(line.split())}", file=out)
     for t in sorted(teams, key=lambda t: t["team"]):
         for n in t["actions"]["notices"]:
-            if n["kind"] == "closed_without_credit":
-                print(
-                    f"{t['team']} notice: #{n['id']} - closed with no building-state time attributed to "
-                    f"{t['team']} after continuous protected participation; "
-                    f"delivery was not counted for {t['team']}.",
-                    file=out,
-                )
-            elif n["kind"] == "protected_without_build":
-                print(
-                    f"{t['team']} notice: #{n['id']} - continuous protected participation with no "
-                    f"building-state time attributed to {t['team']}; "
-                    "check whether the board state reflects actual work.",
-                    file=out,
-                )
+            if tmpl := _CLI_NOTICE_TEXT.get(n["kind"]):
+                print(f"{t['team']} notice: #{n['id']} - {tmpl.format(team=t['team'])}", file=out)
     for t in teams:
         for row in t["actions"]["rows"]:
             if row["level"] in ("red", "amber") and not row.get("handled"):

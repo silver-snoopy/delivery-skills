@@ -38,54 +38,46 @@ However, the current tool has **two operational blind spots** for this failure m
 ### 3.1 Minimum Duration Threshold
 Reuse the existing `_DAY_US = 86_400_000_000` constant in `ledger/metrics.py` (`24h` in UTC microseconds). Exact integer comparison `>= _DAY_US`, avoiding floating-point drift. Formatted `dm_` durations reuse `_fmt_build_days(duration_us)` (e.g., `"1 day"`, `"2.0 days"`, `"5.0 days"`).
 
-### 3.2 Continuous Team-Level Trailing Protected Participation: `_trailing_our_prot_us(h, boundary_us) -> tuple[int, _Interval | None]`
+### 3.2 Continuous Team-Level Trailing Protected Participation: `_trailing_our_prot_us(h, boundary_us) -> int`
 Given item `h` and exclusive upper bound `boundary_us` (`<= self.obs_end`), compute the exact wall-clock microseconds of the **continuous trailing run of team-level protected participation** ending at tick `boundary_us - 1`:
 
-1. Let `g = self.grid(h)`. If `not g.ivs`, return `(0, None)`.
-2. Probe the interval containing tick `boundary_us - 1`: `idx = bisect_right(g.pts, boundary_us - 1) - 1`. If `idx < 0` or `idx >= len(g.ivs)` or `g.ivs[idx].hi <= boundary_us - 1`: return `(0, None)`.
-3. Let `last_iv = g.ivs[idx]`. If `last_iv.is_closed` or not `last_iv.person_p_emails`: return `(0, None)`.
-4. Walk backward `j = idx, idx - 1, ...` while `j >= 0`, `not g.ivs[j].is_closed`, and `bool(g.ivs[j].person_p_emails)`:
-   - For `j == idx`: add `min(g.ivs[j].hi, boundary_us) - g.ivs[j].lo`.
-   - For `j < idx` (adjacent intervals satisfy `g.ivs[j].hi == g.ivs[j + 1].lo`): add `g.ivs[j].hi - g.ivs[j].lo`.
-   - Stop at the first interval where `g.ivs[j].is_closed` or `not g.ivs[j].person_p_emails`.
-5. Return `(total_us, last_iv)`.
+1. Let `g = self.grid(h)`. If `not g.ivs or boundary_us <= g.pts[0] or boundary_us > g.pts[-1]`, return `0`.
+2. Probe the interval containing tick `boundary_us - 1`: `idx = bisect_right(g.pts, boundary_us - 1) - 1`.
+3. If `g.ivs[idx].is_closed` or not `g.ivs[idx].person_p_emails`: return `0`.
+4. Let `start = g.ivs[idx].lo` and walk backward `j = idx - 1, idx - 2, ...` while `j >= 0`, `not g.ivs[j].is_closed`, and `bool(g.ivs[j].person_p_emails)`, updating `start = g.ivs[j].lo`.
+5. Return `boundary_us - start` (exact telescoping sum across adjacent intervals where `g.ivs[j].hi == g.ivs[j + 1].lo`).
 
 **Semantics & invariants (exact):**
-- **What `person_p_emails` captures (from `_Team.grid()` lines 598–635):**
-  - Standalone `New + Blocked` (Proposed-category non-test protected state with no open active or test children) — as well as a `New + Blocked` parent whose only open child is also a `New + Blocked` non-test child — fails the C1 guard (`ledger/metrics.py:619-623`), does **not** populate `person_p_emails`, and therefore never triggers either notice.
+- **What `person_p_emails` captures (from `_Team.grid()` protected-participation attribution):**
+  - Standalone `New + Blocked` (Proposed-category non-test protected state with no open active or test children) — as well as a `New + Blocked` parent whose only open child is also a `New + Blocked` non-test child — fails the `_Team.grid()` C1 guard, does **not** populate `person_p_emails`, and therefore never triggers either notice.
   - Under a parent Story, two child-involved cases **do** populate `person_p_emails` in `grid()`: (a) a protected parent (including `New + Blocked`) with at least one open active or test child (so `qual` is evaluated, capturing our open `Active` or protected child task), and (b) an `Active` parent with no open building children and our open protected child task (including a `New + Blocked` child task). Both cases are intentionally kept as qualifying protected participation (they represent active/blocked sprint work under a parent Story, not standalone backlog triage).
 - **Continuous team-level run, not single state/person:** Uninterrupted protected participation may span multiple team engineers, multiple child tasks, or consecutive protected states (such as `In Review -> In QA`). The duration is the total continuous protected participation ending at `boundary_us`; the state phrase reports only the **last observed positive-duration state** at `boundary_us - 1`.
 - **Last positive-duration state vs. same-timestamp intermediate revisions:** Probing `boundary_us - 1` inspects the last positive-duration grid interval strictly before `boundary_us`. If two revisions share the exact timestamp `ev.t_eff` (e.g., `In Review` for 5 days, then zero-duration `Active` at `ev.t_eff`, then `Closed` at `ev.t_eff`), `ev.t_eff - 1` lands in the 5-day `In Review` interval (zero-duration `Active` adds `0` μs of `our_build_us`). This is intentional and deterministic.
 - **Grid-refinement / no-op invariance:** Inserting arbitrary no-op revisions splits intervals into adjacent sub-intervals with identical `person_p_emails` and `is_closed`, producing the exact same integer microsecond sum.
 
-### 3.3 Participation Source & Privacy-Safe Tag-Aware State Phrase: `_protected_source_and_phrase(h, boundary_us) -> tuple[str, str]`
-Given item `h` at `boundary_us` (when `_trailing_our_prot_us` returned a positive-duration `last_iv`), inspect `r = h.state_before(boundary_us, self.obs_end)` and `open_kids = [kr for _, kr in self.kids_before(h, boundary_us) if not is_closed(kr)]` using `w, ho, te = self._wait_set, self._hold_set, self._test_set`:
+### 3.3 Participation Source & Privacy-Safe Tag-Aware State Phrase: `_protected_source_and_phrase(h, boundary_us) -> tuple[Literal["parent", "child"], str]`
+Given item `h` at `boundary_us` (when `_trailing_our_prot_us` returned `>= _DAY_US`), early-return `("parent", "a protected state")` if `r = h.state_before(boundary_us, self.obs_end)` is `None`; otherwise inspect `r` and `open_kids = [kr for _, kr in self.kids_before(h, boundary_us) if not is_closed(kr)]` using `w, ho, te = self._wait_set, self._hold_set, self._test_set`:
 
 Define a privacy-safe, tag-aware state label helper `_state_label(row, *, active_fallback: bool = False)`:
-1. **Privacy sanitization:** Check whether `raw = row["state"]` mentions any roster member's email (case-insensitive substring) or name (word-bounded case-insensitive match `(?<!\w)term(?!\w)` across `self.people`, matching `render.py:1374-1376`).
-   - If it matches: use fallback `"an active state"` if `active_fallback and not is_protected(row, w, ho, te)` else `"a protected state"`.
+1. **Named/Blocked classification & privacy/blank sanitization:** Compute `named = raw in self._wait_set or raw in self._hold_set or raw in self._test_set` and `blocked = not named and "blocked" in norm_tags(row)` (using `norm_tags(row)` from `ledger/replay.py`). Check whether `raw = row["state"] or ""` mentions any roster member's email (`self.all_roster_emails`, case-insensitive substring) or name (word-bounded case-insensitive match `(?<!\w)term(?!\w)` across `self.people`, matching `run_report()` manager name scan in `ledger/render.py`), or is blank/whitespace (`not raw.strip()`).
+   - If leaked or blank/whitespace: use fallback `"an active state"` if `active_fallback and not (named or blocked)` else `"a protected state"`.
    - Otherwise keep `safe = raw`.
-2. **Tag-aware suffix (using existing normalized tag helper `norm_tags(row)` from `ledger/replay.py:81`):**
-   - If `raw in w or raw in ho or raw in te`: return `safe`.
-   - Else if `"blocked" in norm_tags(row)`: return `f"{safe} (Blocked)"` (or `"a protected state (Blocked)"` if sanitized).
-   - Else: return `safe`.
+2. **Tag-aware suffix:** Return `f"{safe} (Blocked)" if blocked else safe` (ensuring blank/sanitized `Blocked`-tagged rows render cleanly as `"a protected state (Blocked)"` without malformed double spaces).
 
-Determine the exact **source of protected participation** (matching `_Team.grid()` lines 598–627):
+Determine the exact **source of protected participation** (matching `_Team.grid()` protected-participation branches):
 
 1. **Case `"parent"` (direct parent protected participation):**
-   `r is not None and is_protected(r, w, ho, te)` AND `qual = [kr for kr in open_kids if is_protected(kr, w, ho, te) or is_active(kr)]` is **empty** (so `prot_emails` in `grid()` came directly from `r["assigned"]`).
+   `is_protected(r, w, ho, te)` AND `qual = [kr for kr in open_kids if is_protected(kr, w, ho, te) or is_active(kr)]` is **empty** (so `prot_emails` in `grid()` came directly from `r["assigned"]`).
    - Phrase: `_state_label(r)` (e.g., `"In Review"`, `"Active (Blocked)"`, or `"a protected state"` if sanitized).
 2. **Case `"child"` (child-sourced protected participation):**
-   - Subcase 2a (protected parent with qualifying open children `qual`): `r is not None and is_protected(r, w, ho, te)` and `qual` is non-empty (so `prot_emails` came from `qual`, which may contain our `Active` or protected child tasks under a protected parent such as a PO-assigned `In Review` Story).
-     - `ours_kids = [kr for kr in qual if _norm_email(kr["assigned"]) in self.emails]`.
-     - Collect `labels = sorted({_state_label(kr, active_fallback=True) for kr in ours_kids})`.
-     - Phrase: `f"{_state_label(r)} (child: {labels[0]})"` if `len(labels) == 1` else `f"{_state_label(r)} (child tasks)"`.
-   - Subcase 2b (building parent with protected open children and no building children): `r is not None and is_building_state(r, w, ho, te)` and `prot_kids = [kr for kr in open_kids if is_protected(kr, w, ho, te)]` is non-empty (and no open building children exist).
-     - `ours_kids = [kr for kr in prot_kids if _norm_email(kr["assigned"]) in self.emails]`.
-     - Collect `labels = sorted({_state_label(kr) for kr in ours_kids})`.
-     - Phrase: `f"{labels[0]} (child task)"` if `len(labels) == 1` else `"a protected child state"`.
+   - Subcase 2a (protected parent with qualifying open children `qual`): `is_protected(r, w, ho, te)` and `qual` is non-empty (so `prot_emails` came from `qual`, which may contain our `Active` or protected child tasks under a protected parent such as a PO-assigned `In Review` Story).
+     - Collect `labels = {self._state_label(kr, active_fallback=True) for kr in qual if _norm_email(kr["assigned"]) in self.emails}`.
+     - Phrase: `f"{_state_label(r)} (child: {next(iter(labels))})"` if `len(labels) == 1` else `f"{_state_label(r)} (child tasks)"`.
+   - Subcase 2b (building parent with protected open children and no building children): `is_building_state(r, w, ho, te)` and `open_kids` contains our protected child tasks (and no open building children exist).
+     - Collect `labels = {self._state_label(kr) for kr in open_kids if is_protected(kr, w, ho, te) and _norm_email(kr["assigned"]) in self.emails}`.
+     - Phrase: `f"{next(iter(labels))} (child task)"` if `len(labels) == 1` else `"a protected child state"`.
 
-*(Note: `_state_label` ensures a child protected solely by its `Blocked` tag renders as `"Active (Blocked) (child task)"` rather than `"Active (child task)"`, and guarantees no roster name or email can leak via a custom board state name on either parent or child.)*
+*(Note: `_state_label` ensures a child protected solely by its `Blocked` tag renders as `"Active (Blocked) (child task)"` rather than `"Active (child task)"`, handles blank/whitespace state strings cleanly, and guarantees no roster name or email can leak via a custom board state name on either parent or child.)*
 
 ## 4. Closed-Sprint Notice: `closed_without_credit`
 
@@ -96,14 +88,14 @@ Let `ev = h.first_delivered_event(self.obs_end)`. Fire `closed_without_credit` i
 
 1. **Closed on or after sprint start on `S.path`, counted at close:**
    `ev is not None and ev.t_eff >= s0 and ev.row["iteration"] == path and self.is_counted_at_event(h, ev)`.
-   *(Matches the delivered-**handoff** gate at `ledger/metrics.py:1550-1553`, not `deliv_set`: pre-sprint closes with `ev.t_eff < s0` on `S.path` are intentionally excluded from `closed_without_credit`, late closes `[t1, obs_end)` on `S.path` are included, and invisible events at `ev.t_eff >= obs_end` are excluded.)*
+   *(Hoisted once as `deliv_ev` matching the `notices_for_sprint()` delivered-handoff gate, not `deliv_set`: pre-sprint closes with `ev.t_eff < s0` on `S.path` are intentionally excluded from `closed_without_credit`, late closes `[t1, obs_end)` on `S.path` are included, and invisible events at `ev.t_eff >= obs_end` are excluded.)*
 2. **Not credited to our team & zero building-state time attributed to our team:**
    `not self.owned_delivered(h)` and `self.totals(h, ev.t_eff).our_build_us == 0`.
-3. **Not owned by another roster team:**
+3. **Continuous trailing team protected participation `>= _DAY_US` ending at `ev.t_eff`:**
+   `prot_us = self._trailing_our_prot_us(h, ev.t_eff)` satisfies `prot_us >= _DAY_US` (checked before peer-team grid instantiation inside `_Team.protected_takeover_text()` so untouched external items short-circuit in `O(log K)`).
+4. **Not owned by another roster team:**
    `not any(self.peer(o).owned_delivered(h) for o in self._other_teams)`.
    *(Noise-suppression criterion is peer-team **ownership**, even if that peer team uses a different counting level and does not count this item type on its own `manager_` card.)*
-4. **Continuous trailing team protected participation `>= _DAY_US` ending at `ev.t_eff`:**
-   `prot_us, prev_iv = self._trailing_our_prot_us(h, ev.t_eff)` satisfies `prev_iv is not None and prot_us >= _DAY_US`.
 5. **Closing assignment consistency (by participation source and revision):**
    Let `source, state_phrase = self._protected_source_and_phrase(h, ev.t_eff)` (tick-based at `ev.t_eff`), and `ev_email = _norm_email(ev.row["assigned"])`:
    - If `source == "parent"`: require `ev_email == "" or ev_email in self.emails`. *(Accepts unchanged/our closing assignment or cleared `AssignedTo` on close; rejects reassignment to a non-team actor on the closing revision.)*
@@ -123,15 +115,17 @@ Let `ev = h.first_delivered_event(self.obs_end)`. Fire `closed_without_credit` i
   ```
 - **Data contract:** Stored via `_notice("closed_without_credit", i, sprint, text)` — no `"person"` field, never enters `rows` or `reconcile_notes()`.
 
-### 4.3 `team_sprint()` Computation Order, `title_at()` Fallback Fix, and `worked_items` Disposition
+### 4.3 `team_sprint()` Computation Order, Inlined `obs_end`-Bounded Title Fallback, and `worked_items` Disposition
 1. **Compute closed notices once before building `worked_items`:**
    In `team_sprint()`, compute `notices = t.notices_for_sprint(sprint, f, open_credited)` **before** constructing `worked_items` (reusing `notices` in the return dict rather than computing it twice). Let `closed_no_credit_ids = {n["id"] for n in notices if n["kind"] == "closed_without_credit"}`.
-2. **Limit `title_at(i)` fix strictly to the unsafe `h.title` fallback:**
-   Preserve the existing `i in deliv_set` credited-delivery branch verbatim (`ev.row["title"]` when `i in deliv_set` so manager Delivered items titles stay identical when renamed between `t1` and credited late close). Only replace the final unsafe `else h.title` fallback (which leaks titles from revisions `>= t.obs_end`) with:
-   - `row1["title"]` if `row1 := h.state_before(t1, t.obs_end)` is not `None`,
-   - else `ev.row["title"]` if `ev := h.first_delivered_event(t.obs_end)` is not `None`,
-   - else `last_vis["title"]` if `last_vis := h.state_before(t.obs_end, t.obs_end)` is not `None`,
-   - else `""`.
+2. **Inlined truthy `obs_end`-bounded title fallback (no `>= t.obs_end` leak):**
+   - For `delivered_items`, reuse the already-fetched `ev` directly: `ev.row["title"] or ""` (preserving manager Delivered items titles verbatim when renamed between `t1` and credited late close).
+   - For `worked_items`, reuse the already-fetched `row1` and `ev` with a **truthy** `obs_end`-bounded fallback chain so blank/`None` titles at `t1` fall through cleanly to later `obs_end`-visible non-empty titles without ever falling back to `h.title` (which can leak revisions `>= t.obs_end`):
+     - `ev.row["title"]` if `i in deliv_set and ev is not None`,
+     - `or row1["title"]` if `row1 is not None`,
+     - `or ev.row["title"]` if `ev is not None`,
+     - `or lv["title"]` if `lv := h.state_before(t.obs_end, t.obs_end)` is not `None`,
+     - `or ""`.
 3. **Preserve existing sprint-end dispositions in `worked_items`:**
    Include `closed_no_credit_ids` in the `worked_items` ID union (`{i for p in persons for i in p["items"]} | deliv_set | closed_no_credit_ids`) so late-only uncredited closes appear in `worked_items`.
    Keep the existing disposition ladder intact (`delivered`, `reopened (in progress)`, `in progress`, `cut`, `reopened (closed)`, `delivered (other sprint)`, `handed off`) and add **`closed (not counted)`** only in the final non-owned fallback slot (replacing `reviewed` when `i in closed_no_credit_ids`):
@@ -156,13 +150,13 @@ Fire `protected_without_build` iff **all 6 conditions** hold:
    `row["iteration"] == sprint["path"]` and `t.is_counted_at(h, now_us)`.
 2. **Not owned by our team & zero building-state time attributed to our team:**
    `not t.ours_open(h, now_us)` and `t.totals(h, now_us).our_build_us == 0`.
-3. **Not owned by another roster team:**
+3. **Not already delivered earlier:**
+   `h.first_delivered_event(now_us) is None`. *(Once an item has already delivered earlier, moving it to `Active` cannot alter `first_delivered_event`.)*
+4. **Continuous trailing team protected participation `>= _DAY_US` ending at `now_us`:**
+   `prot_us = t._trailing_our_prot_us(h, now_us)` satisfies `prot_us >= _DAY_US` (evaluated inside `t.protected_takeover_text(h, now_us)` before peer-team grid instantiation).
+5. **Not owned by another roster team:**
    `not any(t.peer(o).ours_open(h, now_us) for o in t._other_teams)`.
    *(Same ownership-based noise suppression rule as closed notices, regardless of the peer team's counting level.)*
-4. **Not already delivered earlier:**
-   `h.first_delivered_event(now_us) is None`. *(Once an item has already delivered earlier, moving it to `Active` cannot alter `first_delivered_event`.)*
-5. **Continuous trailing team protected participation `>= _DAY_US` ending at `now_us`:**
-   `prot_us, cur_iv = t._trailing_our_prot_us(h, now_us)` satisfies `cur_iv is not None and prot_us >= _DAY_US`.
 6. **Non-actionable notice isolation:**
    Appended to `running_notices` via `_notice("protected_without_build", i, sprint, text)` and merged into `team_actions()["notices"]` with existing `(sprint_path, id, kind)` deduplication — never enters `rows` or `reconcile_notes()`.
 
@@ -197,9 +191,9 @@ To make both notices reach the DM in agent conversations (agents never open HTML
 
 ## 7. Invariants, Determinism, & Regression Criteria
 
-1. **Deterministic notice & CLI data:** For fixed cache inputs, config, roster, **report date (`today`)**, bounds (`obs_end`, `settle_bound`, `now_us = min(day_start(today, tz), settle_bound)`), **selected sprint, and report mode (`--sprint` vs default running-enabled)**, notice dicts (`team_sprint()["notices"]`, `team_actions()["notices"]`), `worked_items`, and CLI `TEAM notice:` lines are completely deterministic. *(Note: `today` independently determines which running sprint is active at `ledger/render.py:1291` even when `now_us` is clamped by an older `settle_bound`. HTML files still include the current generation timestamp by design.)*
+1. **Deterministic notice & CLI data:** For fixed cache inputs, config, roster, **report date (`today`)**, bounds (`obs_end`, `settle_bound`, `now_us = min(day_start(today, tz), settle_bound)`), **selected sprint, and report mode (`--sprint` vs default running-enabled)**, notice dicts (`team_sprint()["notices"]`, `team_actions()["notices"]`), `worked_items`, and CLI `TEAM notice:` lines are completely deterministic. *(Note: `today` independently determines which running sprint is active in `run_report()`'s running-sprint selector in `ledger/render.py` even when `now_us` is clamped by an older `settle_bound`. HTML files still include the current generation timestamp by design.)*
 2. **Unchanged metrics & notes isolation:** Adding these notices leaves all `manager_` metrics, `person` metrics, `actions["rows"]`, and `notes.md` Answer/Answered baselines unchanged. *(Note: an item that triggers an informational notice may still independently have an actionable row if another rule applies to it — e.g., an item in `planned` that was handed off — and that actionable row behaves identically to before.)*
-3. **Existing Scenarios 5 & 6 (`tests/test_ownership_boundary.py:180-214`):**
+3. **Existing Scenarios 5 & 6 (`ScenarioMatrixTests` in `tests/test_ownership_boundary.py`):**
    - Both existing fixtures place `MAYA` in `In Review` for **exactly 1.0 day (`_DAY_US`)** right before `Closed` with zero team build time (`our_build_us == 0`).
    - Update both tests explicitly:
      - **Scenario 5:** preserve `owned_delivered == False`, `(planned, added, removed, delivered) == ([], [], [], [])`, `carry == []`, `res["build"]["median"] is None`, `res["flow"] is None`; update `[(n["id"], n["kind"]) for n in res["notices"]]` to `[(1, "closed_without_credit")]`, and `worked_items` to `[(1, "closed (not counted)")]`.
@@ -211,13 +205,13 @@ To make both notices reach the DM in agent conversations (agents never open HTML
 
 ## 8. Size Budget & Files to Modify
 
-- Current `ledger/**/*.py` size: **6,411 / 6,600 lines** (189 lines headroom).
-- Estimated production delta: **~60–75 lines** across `ledger/metrics.py` and `ledger/render.py` (final size ~6,480 / 6,600 — well under the cap).
+- Baseline `ledger/**/*.py` size on `main`: **6,411 / 6,600 lines** (189 lines headroom).
+- Final `ledger/**/*.py` size after implementation & review refactor: **6,549 / 6,600 lines** (+138 net lines across `ledger/metrics.py` and `ledger/render.py`, 51 lines headroom under the cap).
 - Files:
-  - `ledger/metrics.py`: `NoticeKind` +2 literals, `_Team._trailing_our_prot_us()`, `_Team._protected_source_and_phrase()` (with privacy-safe `_state_label`), `closed_without_credit` in `notices_for_sprint()`, compute `notices` once before `worked_items`, fix `title_at()` unsafe fallback only, `closed (not counted)` in `worked_items`, `protected_without_build` in `_running()`.
-  - `ledger/render.py`: `_NOTICE_BADGES` +2 entries (`"Closed without credit"`, `"No team build time"`), all-teams `TEAM notice:` CLI output for `closed_without_credit` and `protected_without_build`.
+  - `ledger/metrics.py`: `NoticeKind` +2 literals, `_Team._state_label()`, `_Team._trailing_our_prot_us()`, `_Team._protected_source_and_phrase()`, unified `_Team.protected_takeover_text()`, hoisted `deliv_ev` & `closed_without_credit` in `notices_for_sprint()`, compute `notices` once before `worked_items`, inlined truthy `obs_end`-bounded title fallback, `closed (not counted)` in `worked_items`, `protected_without_build` in `_running()`.
+  - `ledger/render.py`: typed `_NOTICE_BADGES: dict[NoticeKind, str]` +2 entries (`"Closed without credit"`, `"No team build time"`), `_CLI_NOTICE_TEXT: dict[NoticeKind, str]` dict-driven all-teams `TEAM notice:` CLI output, updated DM HTML footnote.
   - `docs/metrics.md`, `docs/design-v3.md`, `AGENTS.md`, `skills/delivery-report/SKILL.md`.
-  - `tests/test_ownership_boundary.py` (update Scenarios 5 & 6 + comprehensive test class below).
+  - `tests/test_ownership_boundary.py` (update Scenarios 5 & 6 + comprehensive T1–T7 test suite).
 
 ## 9. Test Matrix
 

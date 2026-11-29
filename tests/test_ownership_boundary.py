@@ -984,7 +984,6 @@ class MetamorphicRegressionTests(unittest.TestCase):
         self.assertEqual(act_tue["current"]["planned"], [2])
         self.assertNotIn(3, [r["id"] for r in act_tue["rows"]])
 
-
     def test_proposed_story_with_active_child_notice_names_team_in_closed_and_running_sprint(self):
         b = spec_board().sprint("S30", "2026-11-16", "2026-11-27", path=S30_PATH)
         b.item(1).at("2026-11-02 09:00", iteration=S29_PATH, assigned=EXT, state="New")

@@ -26,11 +26,11 @@ For the full formal design specification and metamorphic test oracle, see [docs/
 
 Delivery Ledger reports on the engineers who report to one delivery manager (DM), grouped into teams in `team.csv`. A team may be 100% of a Scrum squad or a small slice — for example, 3 FTEs inside a 30-FTE squad alongside customer engineers and other vendors.
 
-Stakeholders read `manager_` to see **what our people own, build, and deliver**. The DM reads `dm_` to manage **our people's** risks and actions. Naive assignee rules break on shared multi-vendor boards in both directions:
+Stakeholders read `manager_` to see **what the team's engineers own, build, and deliver**. The DM reads `dm_` to manage **the team's** risks and actions. Naive assignee rules break on shared multi-vendor boards in both directions:
 
-- **Blame dumping & inherited baggage:** Assigning a ticket to one of our engineers solely while it sits in `In Review` (waiting) — or rescuing a ticket another vendor left idle for 60 days — must not dump external wait time, zero/negative build time, or pre-takeover QA bounces onto our metrics. Likewise, open work reassigned away to an external engineer must stop firing `Waiting`, `Stuck`, `Too much WIP`, and `RED` alerts against our team.
-- **Credit theft & QA/PO handoffs:** Reassigning a built ticket to a customer QA tester or PO in `In Review`, `Ready for QA`, `On Hold`, or `Blocked` must never strip our team's ownership or delivery credit. Nor should an external engineer grabbing an `Active` ticket right before closing steal credit for work our engineer built.
-- **Sloppy board hygiene:** When our engineer builds work off-board and moves a ticket straight `New -> In Review -> Closed` (or `New -> Closed`), delivery still counts for our team while `build_time` stays unmeasured (`None`, never `0` or `-0.0`).
+- **Blame dumping & inherited baggage:** Assigning a ticket to a team engineer solely while it sits in `In Review` (waiting) — or rescuing a ticket another vendor left idle for 60 days — must not dump external wait time, zero/negative build time, or pre-takeover QA bounces onto the team's metrics. Likewise, open work reassigned away to an external engineer must stop firing `Waiting`, `Stuck`, `Too much WIP`, and `RED` alerts against the team.
+- **Credit theft & QA/PO handoffs:** Reassigning a built ticket to a customer QA tester or PO in `In Review`, `Ready for QA`, `On Hold`, or `Blocked` must never strip the team's ownership or delivery credit. Nor should an external engineer grabbing an `Active` ticket right before closing steal credit for work a team engineer built.
+- **Sloppy board hygiene:** When a team engineer builds work off-board and moves a ticket straight `New -> In Review -> Closed` (or `New -> Closed`), delivery still counts for the team while `build_time` stays unmeasured (`None`, never `0` or `-0.0`).
 
 Delivery Ledger solves these cleanly using four explicit model objects:
 
@@ -81,7 +81,7 @@ For a team `T`, every lower-cased assignee email maps to one of four mutually ex
 | `ours` | Email is in team `T` (`team.csv`) | Competes for team `T` ownership and credit. |
 | `other_roster` | Email is in another team in `team.csv` | Counts in `non_ours` for tie-breaking (teams compete symmetrically); labeled as internal team transfer (`roster_handoff`) in `dm_` notices. |
 | `external` | Non-empty email not in `team.csv` | Counts in `non_ours` for tie-breaking (customer / other vendor); labeled as external handoff (`external_handoff_*`) in `dm_` notices. |
-| `unassigned` | Blank email | Tracked separately in `unassigned_build_us` / `unassigned_prot_us` so unassigned time never silently turns into our credit or non-ours credit. |
+| `unassigned` | Blank email | Tracked separately in `unassigned_build_us` / `unassigned_prot_us` so unassigned time never silently turns into team credit or non-team credit. |
 
 ### 2.4 Team Ownership (`owned_delivered` & `ours_open`), QA/PO Safety & Story vs. Task Guidance
 
@@ -123,7 +123,7 @@ Let `total_build_us = our_build_us + non_ours_build_us + unassigned_build_us` an
 #### Story vs. Task Guidance & Roster Snapshot Disclosure
 
 - **Whole-item counting & nested exclusion:** Every item is whole-counted per team (`count`: `"stories"`, `"tasks"`, or an explicit list of work item types). Children that are themselves counted are excluded from parent attribution so nested counted items are never double-counted.
-- **Multi-vendor Story vs. Task guidance:** For `count: "stories"`, the parent Story's own phase governs workflow phase while open children carry building attribution (and a protected parent Story accumulates no build time). **In heavily shared multi-vendor squads where multiple vendors routinely split tasks under shared User Stories — or on boards that leave Stories `Proposed` while executing work in child Tasks — configure `count: "tasks"`.** When a Story-counting team has active child tasks assigned to our team under an open `Proposed` Story, `dm_` emits a `proposed_with_active_kids` notice.
+- **Multi-vendor Story vs. Task guidance:** For `count: "stories"`, the parent Story's own phase governs workflow phase while open children carry building attribution (and a protected parent Story accumulates no build time). **In heavily shared multi-vendor squads where multiple vendors routinely split tasks under shared User Stories — or on boards that leave Stories `Proposed` while executing work in child Tasks — configure `count: "tasks"`.** When a Story-counting team has active child tasks assigned to the team under an open `Proposed` Story, `dm_` emits a `proposed_with_active_kids` notice.
 - **Sprint calendar (`iteration_root`, rollover-safe & case-insensitive):**
   - `root_of(path)` strips the sprint leaf and intermediate time-period containers — dated containers `> 42` days OR undated trailing segments matching `YYYY`, `YYYY-YY`/`YYYY_YYYY`/`YYYY/YY`, `FY26`/`FY2026`, `Q1`–`Q4`, `H1`–`H2`, `PI-N`, or `Release N` (case-insensitively) with non-overlapping descendant sprints — so Year/FY/Quarter/Half/PI/Release rollovers stay on one continuous sprint calendar. *(Undated labels like `FY26 Q1`, `2026 Q1`, `CY2026`, or `Release 3.1` require pinning a 2+ segment `iteration_root`; period-above-team layouts like `Proj\Release 3\TeamA\...` cannot roll over automatically.)*
   - Teams can pin `"iteration_root"` in `config.json` (inferred during `init`). **`matches_iteration_root`** compares paths **case-insensitively**: a **2+ segment** explicit `iteration_root` (e.g., `Project\TeamA`) matches any descendant container beneath it, while a **1-segment** project root (e.g., `Project`) matches only sprints whose stripped root is `Project` (excluding sibling sub-teams).
@@ -141,7 +141,7 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 
 - **Input:** Visible cache items (`t_eff < obs_end`); sprint instants `s0` (day 1 00:00) and `t0` (day 2 00:00).
 - **Rules:** An item `h` is in `planned` iff **either**:
-  1. **Open and ours at `t0`:** `is_counted_at(h, t0)` is `True`, `state_before(h, t0)` is on `S.path`, not closed, not already delivered before `t0`, and `ours_open(h, t0)` is `True`; **OR**
+  1. **Open and owned by the team at `t0`:** `is_counted_at(h, t0)` is `True`, `state_before(h, t0)` is on `S.path`, not closed, not already delivered before `t0`, and `ours_open(h, t0)` is `True`; **OR**
   2. **Pre-existing sprint item finished on day 1:** `is_counted_at(h, s0)` is `True`, `state_before(h, s0)` was open on `S.path` with `ours_open(h, s0)`, AND `ev = first_delivered_event(h, obs_end)` satisfies `s0 <= ev.t_eff < t0`, `ev.row["iteration"] == S.path`, `is_counted_at_event(h, ev)`, and `owned_delivered(h, obs_end)`.
 - **Outcome:** Frozen commitment set `planned`. A later type change (e.g., `Story -> Task`) before `t1` on an undelivered planned item moves it to `removed` rather than erasing it from `planned`.
 
@@ -168,12 +168,12 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 
 - **Input:** Every `id in planned \ delivered_planned`; sprint-end snapshot `row1 = state_before(h, t1)`; `sprint_at` (§2.1).
 - **Rules:**
-  - **Post-sprint settlement guard:** A post-sprint close in `[t1, obs_end)` (whether inside a `late_grace_days` window or flagged `Late` at `>= late_cutoff(S)`) supersedes `carry` **only if `id in delivered_planned`** (meaning `owned_delivered` is `True`). If a planned item was open at `t1` and closed later on `S.path` *without* our delivery credit, it is not in `delivered_planned` and is classified strictly by its `t1` state (with an `external_handoff_away` or `roster_handoff` notice on `dm_`).
+  - **Post-sprint settlement guard:** A post-sprint close in `[t1, obs_end)` (whether inside a `late_grace_days` window or flagged `Late` at `>= late_cutoff(S)`) supersedes `carry` **only if `id in delivered_planned`** (meaning `owned_delivered` is `True`). If a planned item was open at `t1` and closed later on `S.path` *without* team delivery credit, it is not in `delivered_planned` and is classified strictly by its `t1` state (with an `external_handoff_away` or `roster_handoff` notice on `dm_`).
   - Let `later = sprint_at.get(row1["iteration"])` if `row1` else `None`, and let `eligible_later` be `True` when `later` is a valid sprint starting after `S.start` under `same_iteration_root(later, S)` (honoring pinned `iteration_root` and surviving Year/FY/Quarter/Half/PI/Release rollovers).
   - **`still_open_ours(h, t1)`** `= row1 is not None and not is_closed(row1) and is_counted_at(h, t1) and (row1["iteration"] == S.path or eligible_later) and ours_open(h, t1)`.
   - **4-way Scope partition (`planned = delivered_planned ⊔ carry ⊔ handed_off ⊔ removed`):**
     - If `still_open_ours(h, t1)` -> **`carry`**.
-    - Else if ownership transferred away from our team (still open and counted on any valid sprint at `t1` under a non-ours owner, OR delivered in `[s0, t1)` while counted at the delivery event by a non-ours owner) -> **`handed_off`**.
+    - Else if ownership transferred away from the team (still open and counted on any valid sprint at `t1` under a non-team owner, OR delivered in `[s0, t1)` while counted at the delivery event by a non-team owner) -> **`handed_off`**.
     - Else (returned to backlog / moved off-sprint, cut via `is_cut`, or retyped away from the team's counted level before `t1`) -> **`removed`**.
   - **`Times carried`** = cumulative count of ended sprints up to and including `S` where `id in carry`.
   - **`On Hold`** = count of Mon–Fri dates in `[S.start, S.end]` overlapping any interval in `[s0, min(t1, obs_end))` where `is_held` AND `ours_on_interval` hold (context only; never alters figures or status).
@@ -227,10 +227,10 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 
 - **Input:** Delivered items `h` in `now_window` (last 3 sprints), `before_window` (preceding 3 sprints), and 6-sprint `window`; `test_states`; `obs_end`.
 - **Rules:**
-  - Define `s = first_ours_owned_active(h, ev)` = earliest `lo < ev.t_eff` on `G` where `ours_on_interval(h, lo)` AND `has_active_or_prot_work(h, lo)` are both `True` (or `None` if never actively/protectedly owned by us before close).
+  - Define `s = first_ours_owned_active(h, ev)` = earliest `lo < ev.t_eff` on `G` where `ours_on_interval(h, lo)` AND `has_active_or_prot_work(h, lo)` are both `True` (or `None` if never actively/protectedly owned by the team before close).
   - **Pre-delivery test presence (for `tracked`):** `True` iff there exists an interval `[lo, hi)` on `G` with `s is not None and s <= lo < ev.t_eff` where `is_test(state_at(h, lo))`. (Bounded at `ev.t_eff`; post-close edits cannot flip `tracked`.)
   - **Test-episode attribution:** Partition `is_test` intervals in `[0, ev.t_eff)` into maximal contiguous test episodes `[te_start, te_end)`. Determine `ours_submitted(te_start)`:
-    1. If `s is None` or `te_start < s`: **`False`** (occurred before our team owned active/protected work on the item).
+    1. If `s is None` or `te_start < s`: **`False`** (occurred before the team owned active/protected work on the item).
     2. Else if `last_builder(h, te_start)` is non-empty: **`"ours" in last_builder(h, te_start)`** (the builder who submitted the item to test).
     3. Else (zero prior building time before `te_start`): **`ours_open(h, te_start)`** (ownership at the tick strictly before entering test — never inferred from the QA recipient assigned upon entry).
   - **Return predicate `returned(h, obs_end)`:** `True` iff **either**:
@@ -282,7 +282,7 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 - **Outcome:** Drives carry-over age thresholds (`older than the team's P85`) and DM RAG status.
 
 #### Team vs. Rest of Squad (`rest`, `dm_` only)
-- **Input:** Delivered items for `"Team engineers"` and non-ours counted items closed on `S.path` under team members' main area paths.
+- **Input:** Delivered items for `"Team engineers"` and non-team counted items closed on `S.path` under team members' main area paths.
 - **Rules:**
   - Uses a **common lifetime clock** (`lifetime_cycle_days` from item's first active state to `ev.t_eff`, and `lifetime_waiting_share`) for **BOTH** `"Team engineers"` and `"Rest of squad"` rows so the comparison is apples-to-apples and never clashes with the ownership-scoped `team's P85`.
   - Members' main areas use **time-weighted area** strictly over open Building and Protected intervals `< t1` (excluding `Closed` and `Unprotected Proposed`; time-weighting makes weights invariant to no-op revisions).
@@ -314,15 +314,15 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 
 | Notice Kind | When It Fires |
 |---|---|
-| `no_build_state` | Delivered item owned by us had `our_build_us == 0` (e.g., `New -> In Review -> Closed` or `New -> Closed`). |
-| `external_handoff_ours` | Delivered item owned by us also had `ext_build_us > 0` (an external actor built on it; also surfaces C4 reclaimed-credit deliveries). |
-| `external_handoff_away` | Our team lost ownership via an actual `ours -> not-ours` transfer during `S` (`[s0, t1)` for open handoffs, or `[s0, ev.t_eff)` for delivered-by-others handoffs so pre-sprint handoffs do not spam later sprints) to an `external` actor, with `our_build_us > 0` or `id in planned(S)`. |
+| `no_build_state` | Delivered item owned by the team had `our_build_us == 0` (e.g., `New -> In Review -> Closed` or `New -> Closed`). |
+| `external_handoff_ours` | Delivered item owned by the team also had `ext_build_us > 0` (an external actor built on it; also surfaces C4 reclaimed-credit deliveries). |
+| `external_handoff_away` | The team lost ownership via an actual `ours -> not-ours` transfer during `S` (`[s0, t1)` for open handoffs, or `[s0, ev.t_eff)` for delivered-by-others handoffs so pre-sprint handoffs do not spam later sprints) to an `external` actor, with `our_build_us > 0` or `id in planned(S)`. |
 | `roster_handoff` | Same as `external_handoff_away` (requiring an actual `ours -> not-ours` transfer in `[s0, ev.t_eff)` for delivered-by-others notices), when handed over to another roster team (`other_roster`, named explicitly): reports `(counted for <OTHER>)` when that team counts the item's level (picking the first counted winner if multiple roster teams own it), `(<TEAM> does not count this level)` when the recipient team does not count the item's level, and also notes handoffs to roster members with no team in `team.csv`. |
 | `shared_roster` | Item credited (delivered or open) to 2+ roster teams. *(Separately, the cross-team deduplication footnote on `manager_` is driven by `shared_roster_ids()` across reported teams' closed-sprint `delivered`, `added`, and `carry` sets, independent of `dm_` notices.)* |
 | `proposed_with_active_kids` | Story-counting team has an open `Proposed` Story on `S.path` with at least one open active child task assigned to `ours`. |
 | `reopened` | Any closed → non-closed transition (including `Proposed`) within `[s0, t1)`. |
 | `closed_without_credit` (`Closed without credit`) | Uncredited delivered item closed on or after `s0` on `S.path` (counted at close, `our_build_us == 0`, not owned by another roster team, and no closing-revision reassignment to an outsider) after `>= 24h` of continuous team-level protected participation ending at close. |
-| `protected_without_build` (`No team build time`) | Running-sprint early warning (`now_us > s0`) for an open, not-yet-delivered item on the running sprint (counted at `now_us`, `our_build_us == 0`, owned by neither our team nor another roster team) with `>= 24h` of continuous team-level protected participation ending at `now_us`. |
+| `protected_without_build` (`No team build time`) | Running-sprint early warning (`now_us > s0`) for an open, not-yet-delivered item on the running sprint (counted at `now_us`, `our_build_us == 0`, owned by neither the team nor another roster team) with `>= 24h` of continuous team-level protected participation ending at `now_us`. |
 
 *(Known accepted noise for `closed_without_credit` / `protected_without_build`: a Friday-afternoon review closed Monday morning spans ~3 wall-clock days and passes the 24-hour threshold; supplied QA engineers holding externally built tickets in `In QA` for `>= 24h` before closing also appear in this folded non-actionable panel.)*
 
@@ -335,15 +335,15 @@ All metrics below are evaluated under the single exclusive observation bound `ob
   2. **`responsible_now(person, h, boundary_ts)`** (for `ours_open` items): current team assignee on open building/open children or parent in unprotected states, or last internal builder (falling back to current/last internal protected assignee) in protected states; falls back to `"Unassigned"` if none. Drives `owner()`, `oldest`, and running `No work`.
   3. **`participated_in_sprint(person, h, S, upper)`**: positive `person_build_us` or `person_prot_us` in `[s0, upper)`, OR `contributed_delivery` (**including closed-sprint post-sprint deliveries with `ev.t_eff >= t1`, regardless of `late_grace_days`** on closed sprints so post-sprint or late closes never fire contradictory `RED: No work`), OR `responsible_now`. Closed `No work` requires zero participation; running `No work` (only when `now > s0`) requires zero open `responsible_now` **and** zero participation so far — so finishing all sprint work on Thursday never fires a false `RED: No work` on Friday.
 - **CLI `worked on:` explicit dispositions:** Each `TEAM worked on: #ID TITLE (<disposition>)` line uses one of nine exact dispositions:
-  - `delivered` — delivered in this sprint while owned by our team (and not reopened-open at `t1`).
-  - `reopened (in progress)` — delivered in this or an earlier sprint, reopened before sprint end, and still open and ours at `t1`.
-  - `in progress` — owned by our team and open at sprint end (not delivered).
-  - `handed off` — had our team's work, then ownership moved to another team or external actor.
+  - `delivered` — delivered in this sprint while owned by the team (and not reopened-open at `t1`).
+  - `reopened (in progress)` — delivered in this or an earlier sprint, reopened before sprint end, and still open and owned by the team at `t1`.
+  - `in progress` — owned by the team and open at sprint end (not delivered).
+  - `handed off` — had the team's work, then ownership moved to another team or external actor.
   - `cut` — removed / cancelled / closed as not delivered.
-  - `reopened (closed)` — owned by our team and closed at sprint end, after being reopened before sprint end or initially delivered before this sprint.
-  - `delivered (other sprint)` — owned by our team and delivered on a different sprint's iteration.
+  - `reopened (closed)` — owned by the team and closed at sprint end, after being reopened before sprint end or initially delivered before this sprint.
+  - `delivered (other sprint)` — owned by the team and delivered on a different sprint's iteration.
   - `closed (not counted)` — non-owned fallback for an item matching `closed_without_credit` (closed on `S.path` after `>= 24h` of continuous team-level protected participation with zero team build time, when not already classified under an earlier sprint-end disposition).
-  - `reviewed` — our engineer touched the item only in a protected/review state during the sprint without our team owning it (and without triggering `closed_without_credit`).
+  - `reviewed` — a team engineer touched the item only in a protected/review state during the sprint without the team owning it (and without triggering `closed_without_credit`).
   *(Agents must exclude `handed off`, `cut`, `reopened (closed)`, `delivered (other sprint)`, `closed (not counted)`, and `reviewed` items from current-sprint `## Summary` highlights.)*
 - **CLI informational `TEAM notice:` lines:** For every team (including teams without a closed sprint), `report` also prints a duration-free, title-free, state-name-free informational `TEAM notice: #ID - <message>` line for each `closed_without_credit` and `protected_without_build` notice. These lines are strictly informational: agents surface them to the DM without quoting figures, opening HTML, writing them into `notes.md`, or treating them as `TEAM action:` prompts.
 - **Outcome:** Private `people/person_NAME_DATE.html` (DM only) and unambiguous CLI prompts for `notes.md`.
@@ -359,7 +359,7 @@ Every report generated under fixed inputs and a single `obs_end` unconditionally
 3. **Strict positive measured build time:** Because `build_start` and `handoff` share unified grid `G` and `is_building_state` is disjoint from `is_test`, `our_build_us > 0` implies `build_us > 0`. Output never produces `-0.0` or `0 days` for a measured build (sub-precision positives render `<0.1 day`).
 4. **Exact integer flow partition & unique 100% sum:** `B_us + W_us + O_us == T_us` holds in integer microseconds per item and pooled; Hamilton apportionment with tie order `(other, waiting, building)` yields unique non-negative integers summing to `100` whenever `T_all > 0`.
 5. **Protected-state QA/PO safety (parent & Story child):** Once `our_build_us > 0`, reassigning an item (or a Story's building child) to a non-team actor in any `is_protected` state (even if `category == "Proposed"`) never adds to `non_ours_build_us`, never changes `last_builder`, and never strips ownership.
-6. **No review-only inheritance:** Whenever `our_build_us == 0` and `(non_ours_build_us + unassigned_build_us) > 0`, `owned_delivered` and protected-state `ours_open` are `False`. With zero building time anywhere, Proposed-category non-test protected states do not accumulate `*_prot_us`, and across non-Proposed protected states and Proposed-category `test_states` our team must hold `>= 50%` of accumulated protected time (`our_prot_us >= non_ours_prot_us + unassigned_prot_us`).
+6. **No review-only inheritance:** Whenever `our_build_us == 0` and `(non_ours_build_us + unassigned_build_us) > 0`, `owned_delivered` and protected-state `ours_open` are `False`. With zero building time anywhere, Proposed-category non-test protected states do not accumulate `*_prot_us`, and across non-Proposed protected states and Proposed-category `test_states` the team must hold `>= 50%` of accumulated protected time (`our_prot_us >= non_ours_prot_us + unassigned_prot_us`).
 7. **Delivered event immutability (parent & child):** Delivery facts (`closed_in`, `owned_delivered`, `build_start`, `first_ours_owned_active`, `handoff`, `build_us`, `team_cycle_days`, `time_split`, `waiting_states_seen`) read strictly from `ev.row`, parent revisions `<= ev.t_eff`, and child revisions strictly `< ev.t_eff`. Post-close parent edits or child edits at `>= ev.t_eff` cannot alter them (only `first-time pass` reopen detection inspects parent revisions in `(ev.rev, obs_end)`).
 
 ---
@@ -370,13 +370,13 @@ Assume `ALFA = {Maya}`, external engineer `ext@c`, customer QA `qa@c`, `waiting_
 
 | Scenario | History on `S29` | Ownership & Scope | Build Time | Where the Time Goes | First-Time Pass | `dm_` Notice |
 |---|---|---|---|---|---|---|
-| **1. Normal delivery** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `Closed` Nov 6 | **Ours**; `Planned` -> `Delivered (Planned)` | `3.0 days` | `4d` cal, `100% build` | Pass | None |
-| **2. Customer QA / PO handoff** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `Ready for QA` (`qa@c`, even if ADO `Proposed`) Nov 6 (4d) -> `Closed` Nov 10 | **Ours** (protected QA safety); `Planned` -> `Delivered (Planned)` | `3.0 days` (stops at QA handoff) | `8d` cal, `43% build · 0% wait · 57% other` | Pass | None |
-| **3. Credit-theft guard** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `ext@c` `Active` Nov 6 (2h) -> `Closed` Nov 6 | **Ours** (`3d >= 2h` majority build); `Planned` -> `Delivered (Planned)` | `3.0 days` (external 2h excluded) | `4d` cal, `97% build · 3% other` | Pass | `external_handoff_ours` |
-| **4. Rescue (`100d -> 8d`)** | `ext@c` `Active` Jul 20 (100d) + 2 QA fails -> enters `S29` under Maya `Active` Nov 3 (8d) -> `In Review` Nov 11 (2d) -> `Closed` Nov 13 | **Ours** (last builder); `Added` -> `Delivered (Added)` | `8.0 days` (only Maya's build) | `11d` cal (Nov 3–13), `80% build · 20% wait (In Review)` | **Pass** (pre-takeover QA fails ignored) | `external_handoff_ours` |
-| **5. `In Review` blame-dump exclusion** | (a) `ext@c` `Active` 5d -> `In Review` 56d -> Maya `In Review` 1d -> `Closed`; or (b) unassigned/ext `In Review` 60d (0 build) -> Maya `In Review` 1d -> `Closed` | **Not ours** (`our_build = 0`, or `1d < 60d` protected) | Excluded | Excluded | Excluded | `closed_without_credit` (`>= 24h`; `None` if `< 24h`) |
-| **6. Sloppy hygiene (`New -> In Review -> Closed`)** | Maya `New` Nov 2 -> `In Review` Nov 3 (5d) -> `Closed` Nov 8 | **Ours** (`5d >= 0` protected); `Planned` -> `Delivered (Planned)` | **`None`** (unmeasured; excluded from median, `(m of n measured)` shown) | `6d` cal, `0% build · 100% wait (In Review)` | Pass (if tracked) | `no_build_state` |
+| **1. Normal delivery** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `Closed` Nov 6 | **Counts for the team**; `Planned` -> `Delivered (Planned)` | `3.0 days` | `4d` cal, `100% build` | Pass | None |
+| **2. Customer QA / PO handoff** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `Ready for QA` (`qa@c`, even if ADO `Proposed`) Nov 6 (4d) -> `Closed` Nov 10 | **Counts for the team** (protected QA safety); `Planned` -> `Delivered (Planned)` | `3.0 days` (stops at QA handoff) | `8d` cal, `43% build · 0% wait · 57% other` | Pass | None |
+| **3. Credit-theft guard** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `ext@c` `Active` Nov 6 (2h) -> `Closed` Nov 6 | **Counts for the team** (`3d >= 2h` majority build); `Planned` -> `Delivered (Planned)` | `3.0 days` (external 2h excluded) | `4d` cal, `97% build · 3% other` | Pass | `external_handoff_ours` |
+| **4. Rescue (`100d -> 8d`)** | `ext@c` `Active` Jul 20 (100d) + 2 QA fails -> enters `S29` under Maya `Active` Nov 3 (8d) -> `In Review` Nov 11 (2d) -> `Closed` Nov 13 | **Counts for the team** (last builder); `Added` -> `Delivered (Added)` | `8.0 days` (only Maya's build) | `11d` cal (Nov 3–13), `80% build · 20% wait (In Review)` | **Pass** (pre-takeover QA fails ignored) | `external_handoff_ours` |
+| **5. `In Review` blame-dump exclusion** | (a) `ext@c` `Active` 5d -> `In Review` 56d -> Maya `In Review` 1d -> `Closed`; or (b) unassigned/ext `In Review` 60d (0 build) -> Maya `In Review` 1d -> `Closed` | **Does not count** (`our_build = 0`, or `1d < 60d` protected) | Excluded | Excluded | Excluded | `closed_without_credit` (`>= 24h`; `None` if `< 24h`) |
+| **6. Sloppy hygiene (`New -> In Review -> Closed`)** | Maya `New` Nov 2 -> `In Review` Nov 3 (5d) -> `Closed` Nov 8 | **Counts for the team** (`5d >= 0` protected); `Planned` -> `Delivered (Planned)` | **`None`** (unmeasured; excluded from median, `(m of n measured)` shown) | `6d` cal, `0% build · 100% wait (In Review)` | Pass (if tracked) | `no_build_state` |
 
 > **Known limitations & design disclosures:**
-> - **Open-vs-delivery credit-reclaim seam (Branch 1):** While open in `Active`, `ours_open` follows the current active builder so operational WIP/Stuck alerts stop immediately if an external actor takes the ticket in `Active`. At delivery, Branch 1 prioritizes anti-credit-theft: if our engineer built the majority of the item and an external actor briefly held `Active` across a sprint boundary before closing it, `ours_open(h, t1)` is `False` while `owned_delivered(h, obs_end)` reclaims delivery credit (`True`), surfaced via `external_handoff_ours` on `dm_`.
-> - **Adversarial double-abuse:** If an external engineer sits in `Active` for 100 days, our engineer rescues it in `Active` for 10 days, and the external engineer grabs it back in `Active` for 1 hour to close it, the external engineer is both `last_builder` and holds more total build wall-clock time (`100d + 1h > 10d`), so the item is excluded from `manager_`. However, `external_handoff_away` immediately surfaces a notice on `dm_` naming the handed-off item and our team's build time (e.g., `10.0 days`, without an engineer name) so the DM can address it directly.
+> - **Open-vs-delivery credit-reclaim seam (Branch 1):** While open in `Active`, `ours_open` follows the current active builder so operational WIP/Stuck alerts stop immediately if an external actor takes the ticket in `Active`. At delivery, Branch 1 prioritizes anti-credit-theft: if a team engineer built the majority of the item and an external actor briefly held `Active` across a sprint boundary before closing it, `ours_open(h, t1)` is `False` while `owned_delivered(h, obs_end)` reclaims delivery credit (`True`), surfaced via `external_handoff_ours` on `dm_`.
+> - **Adversarial double-abuse:** If an external engineer sits in `Active` for 100 days, a team engineer rescues it in `Active` for 10 days, and the external engineer grabs it back in `Active` for 1 hour to close it, the external engineer is both `last_builder` and holds more total build wall-clock time (`100d + 1h > 10d`), so the item is excluded from `manager_`. However, `external_handoff_away` immediately surfaces a notice on `dm_` naming the handed-off item and the team's build time (e.g., `10.0 days`, without an engineer name) so the DM can address it directly.

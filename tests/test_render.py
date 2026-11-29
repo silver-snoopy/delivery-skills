@@ -1098,7 +1098,8 @@ class RunReportTest(unittest.TestCase):
         self.assertIn("<h2>BETA</h2>", dm)  # BETA has no closed sprint, so no status chip
         self.assertIn("<h3>Current sprint</h3>", dm)
         beta_actions = dm.split("<h2>BETA</h2>")[1].split('<div class="foot">')[0]
-        self.assertIn("No closed sprint available for comparison.", beta_actions)
+        self.assertIn("No ended sprint:", beta_actions)
+        self.assertNotIn("No closed sprint available for comparison.", beta_actions)
         self.assertNotIn("No other delivered work items", beta_actions)
         self.assertIn("Lena Ford", dm)
         self.assertIn("<td>Now</td>", dm)

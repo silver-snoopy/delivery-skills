@@ -93,7 +93,7 @@ class SuggestTest(unittest.TestCase):
     def test_suggest_test_states(self):
         b = board()
         states = (
-            ("Ready for QA", "InProgress"),
+            ("Ready for QA", "Proposed"),
             ("In Review", "InProgress"),
             ("On Hold", "InProgress"),
             ("Verify", "Resolved"),
@@ -101,18 +101,19 @@ class SuggestTest(unittest.TestCase):
             ("Acceptance", "InProgress"),
             ("Testing", "InProgress"),
             ("Resolved", "Resolved"),
-            ("Test backlog", "Proposed"),
+            ("New", "Proposed"),
             ("Test done", "Completed"),
             ("Test removed", "Removed"),
         )
         for i, (state, category) in enumerate(states, 1):
             b.item(i).at("2026-10-06 09:00", state=state, category=category, assigned=MAYA)
         s = setup.suggest(b.cache(), STAFF, [])
-        self.assertEqual(
-            s["test"], ["Acceptance", "In Review", "Ready for QA", "Resolved", "Testing", "UAT", "Verify"]
-        )
+        self.assertEqual(s["test"], ["Acceptance", "Ready for QA", "Resolved", "Testing", "UAT", "Verify"])
+        self.assertIn("In Review", s["waiting"])
+        self.assertNotIn("In Review", s["test"])
         self.assertNotIn("Active", s["test"])
         self.assertNotIn("On Hold", s["test"])
+        self.assertNotIn("New", s["test"])
 
 
 class InitTest(unittest.TestCase):
@@ -196,11 +197,12 @@ class InitTest(unittest.TestCase):
 
     def test_test_states_proposed_and_saved(self):
         b = board()
-        b.item(1).at("2026-10-06 09:00", state="Ready for QA", assigned=MAYA)
+        b.item(1).at("2026-10-06 09:00", state="Ready for QA", category="Proposed", assigned=MAYA)
         b.item(2).at("2026-10-06 09:00", state="In Review", assigned=MAYA)
         _, text = self.run_init(b.cache())
-        self.assertIn("Proposed test states: In Review, Ready for QA", text)
-        self.assertEqual(load_config(self.d).test_states, ["In Review", "Ready for QA"])
+        self.assertIn("Proposed test states: Ready for QA", text)
+        self.assertEqual(load_config(self.d).test_states, ["Ready for QA"])
+        self.assertEqual(load_config(self.d).waiting_states, ["In Review"])
 
     def test_configured_test_states_are_kept(self):
         from ledger.config import Config, save_config

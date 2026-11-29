@@ -27,7 +27,10 @@ DEFAULT_NOT_DELIVERED = [
 DEFAULT_MANAGER_METRICS = ("planned", "delivered", "throughput", "build_time", "first_pass")
 KNOWN_METRICS = (*DEFAULT_MANAGER_METRICS, "po_satisfaction")
 _TEAM_KEYS = {"count", "metrics", "show_flow", "iteration_root"}
-_PERIOD_SEG = re.compile(r"^(?:\d{4}|Q[1-4]|PI[-_ ]?\d+)$", re.I)
+_PERIOD_SEG = re.compile(
+    r"^(?:\d{4}(?:[-_/]\d{2,4})?|FY\d{2,4}|Q[1-4]|H[12]|PI[-_ ]?\d+|Release[-_ ]?\d+)$",
+    re.I,
+)
 MAX_SPRINT_DAYS = 42
 CONFIG_FILE = "config.json"
 TEAM_COLUMNS = ["name", "email", "team", "joined", "left", "allocation"]
@@ -258,9 +261,10 @@ def is_sprint(it: dict | None) -> bool:
 
 
 def matches_iteration_root(path: str, norm_root: str, root: str) -> bool:
-    """True when `path`'s stripped root equals `norm_root`, or `norm_root` pins a container
-    under `root` (e.g. `Proj\\TeamA\\2026` when `root` is `Proj\\TeamA`)."""
-    return root == norm_root or (path.startswith(norm_root + "\\") and norm_root.startswith(root + "\\"))
+    """True when `path`'s stripped root equals `norm_root` (case-insensitively), or when a
+    multi-segment `norm_root` is a path prefix of `path`."""
+    p_low, nr_low, r_low = path.lower(), norm_root.lower(), root.lower()
+    return r_low == nr_low or ("\\" in nr_low and p_low.startswith(nr_low + "\\"))
 
 
 def root_of_iteration(path: str, iterations: dict[str, dict] | Sequence[dict] | None = None) -> str:
@@ -289,7 +293,7 @@ def root_of_iteration(path: str, iterations: dict[str, dict] | Sequence[dict] | 
                     for p, it in it_map.items()
                     if is_sprint(it)
                 ]
-            spans = sorted((s, e) for p, s, e in sprints if p.startswith(cur + "\\"))
+            spans = sorted((s, e) for p, s, e in sprints if p.lower().startswith(cur.lower() + "\\"))
             if any(a[1] >= b[0] for a, b in pairwise(spans)):
                 break
             parts.pop()

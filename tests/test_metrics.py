@@ -41,7 +41,7 @@ def run(b, team, name, people=PEOPLE, notes=None, days_off=None, cfg=None):
 
 def kinds(t, i):
     """The figure lists that hold item `i`."""
-    keys = ("planned", "delivered_planned", "added", "removed", "delivered", "late")
+    keys = ("planned", "delivered_planned", "added", "removed", "handed_off", "delivered", "late")
     return [k for k in keys if i in t[k]] + (["carry"] if i in [c["id"] for c in t["carry"]] else [])
 
 
@@ -324,23 +324,23 @@ class SprintFigureTests(unittest.TestCase):
         self.assertEqual(names("ALFA"), ["S28", "S29", "S30"])
         self.assertEqual(names("ALFA", parse_ts("2026-11-08T00:00:00Z")), ["S28", "S29"])
 
-    def test_never_active_item_reassigned_away_is_planned_and_removed(self):
+    def test_never_active_item_reassigned_away_is_planned_and_handed_off(self):
         b = board()
         b.item(1).at("2026-10-26 09:00", iteration=S29, assigned=MAYA).at("2026-11-02 09:00", assigned=PO)
-        self.assertEqual(kinds(run(b, "ALFA", "S29"), 1), ["planned", "removed"])
+        self.assertEqual(kinds(run(b, "ALFA", "S29"), 1), ["planned", "handed_off"])
 
     def test_never_active_item_reassigned_in_is_added_not_planned(self):
         b = board()
         b.item(1).at("2026-10-26 09:00", iteration=S29, assigned=PO).at("2026-11-02 09:00", assigned=MAYA)
         self.assertEqual(kinds(run(b, "ALFA", "S29"), 1), ["added"])
 
-    def test_active_item_reassigned_away_is_planned_and_removed(self):
+    def test_active_item_reassigned_away_is_planned_and_handed_off(self):
         b = board()
         b.item(1).at("2026-10-26 09:00", iteration=S29, assigned=MAYA, state="Active").at(
             "2026-11-02 09:00", assigned=PO
         )
         t = run(b, "ALFA", "S29")
-        self.assertEqual(kinds(t, 1), ["planned", "removed"])
+        self.assertEqual(kinds(t, 1), ["planned", "handed_off"])
         self.assertEqual([(n["id"], n["kind"]) for n in t["notices"]], [(1, "external_handoff_away")])
 
     def test_reassigned_to_us_mid_sprint_moved_on_is_added_not_planned_or_carry(self):

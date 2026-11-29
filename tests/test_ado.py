@@ -469,6 +469,77 @@ class AdoTest(unittest.TestCase):
             ],
         )
 
+    def test_fetch_timestamps_start_and_child_expansion_is_idempotent(self):
+        from datetime import UTC, datetime
+
+        bug = rev(20, 1, parent=100)
+        bug["fields"]["System.WorkItemType"] = "Bug"
+        story = rev(100, 1)
+        sibling = rev(101, 1, parent=100, assigned=None)
+        sibling["fields"]["System.WorkItemType"] = "Task"
+        grandchild = rev(201, 1, parent=101, assigned=None)
+        grandchild["fields"]["System.WorkItemType"] = "Task"
+        story10 = rev(10, 1)
+        child11 = rev(11, 1, parent=10, assigned=None)
+        child11["fields"]["System.WorkItemType"] = "Task"
+        grandchild21 = rev(21, 1, parent=11, assigned=None)
+        grandchild21["fields"]["System.WorkItemType"] = "Task"
+        all_revs = [story10, child11, grandchild21, bug, story, sibling, grandchild]
+        parent_map = {10: [11], 11: [21], 100: [20, 101], 101: [201]}
+
+        def make_http():
+            calls = []
+
+            def fake_http(method, url, body):
+                calls.append((method, url, body))
+                u = unquote(url)
+                m = re.search(r"/workitems/(\d+)/revisions", u)
+                if m:
+                    wid = int(m.group(1))
+                    return {"value": [r for r in all_revs if r["id"] == wid]}
+                if "/_apis/wit/wiql" in u:
+                    q = (body or {}).get("query", "")
+                    if "[System.Parent] IN" in q:
+                        pids = [int(x) for x in re.search(r"IN \(([^)]+)\)", q).group(1).split(",")]
+                        kids = [k for pid in pids for k in parent_map.get(pid, ())]
+                        return {"workItems": [{"id": k} for k in kids]}
+                    if "EVER" in q:
+                        return {"workItems": [{"id": 20}]}
+                    return {"workItems": [{"id": 10}]}
+                if "processconfiguration" in u:
+                    return {
+                        "requirementBacklog": {"workItemTypes": [{"name": "User Story"}]},
+                        "taskBacklog": {"workItemTypes": [{"name": "Task"}]},
+                    }
+                if "/states" in u:
+                    return {"value": [{"name": "Active", "category": "InProgress"}]}
+                if "classificationnodes/Iterations" in u:
+                    return NODES
+                if "workitemsbatch" in u:
+                    return {"value": []}
+                raise AssertionError(u)
+
+            return fake_http, calls
+
+        t_start = datetime(2026, 11, 13, 10, 0, 0, 123456, tzinfo=UTC)
+        t_later = datetime(2026, 11, 13, 10, 0, 5, 999999, tzinfo=UTC)
+        with mock.patch("ledger.ado.datetime") as dt_mock:
+            dt_mock.now.side_effect = [t_start, t_later]
+            http1, _ = make_http()
+            d1 = fetch(self.client(http1), "Proj\\Claims", ["maya.r@vendor.example"], date(2026, 11, 13))
+        self.assertEqual(d1["fetched"], "2026-11-13T10:00:00.123456Z")
+        ids1 = sorted({r["id"] for r in d1["revisions"]})
+        self.assertEqual(ids1, [10, 11, 20, 100, 101])
+
+        http2, _ = make_http()
+        d2 = fetch(
+            self.client(http2), "Proj\\Claims", ["maya.r@vendor.example"], date(2026, 11, 13), known=ids1
+        )
+        ids2 = sorted({r["id"] for r in d2["revisions"]})
+        self.assertEqual(ids2, ids1)
+        self.assertNotIn(21, ids2)
+        self.assertNotIn(201, ids2)
+
     def test_fetch_checks_rows(self):
         with self.assertRaises(AdoError):
             fetch(self.client(Fake(revisions=[rev(1, 1, state="Weird")])), "Proj", [], date(2026, 11, 13))

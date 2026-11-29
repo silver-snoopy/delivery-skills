@@ -376,11 +376,13 @@ def _figs(t: dict, metrics=None) -> str:
 
 
 def _scope(t: dict) -> str:
-    changes = (
-        f"+{len(t['added'])} added / −{len(t['removed'])} removed mid-sprint"
-        if t["added"] or t["removed"]
-        else "no changes mid-sprint"
-    )
+    handed = t.get("handed_off") or ()
+    parts = []
+    if t["added"] or t["removed"]:
+        parts.append(f"+{len(t['added'])} added / −{len(t['removed'])} removed mid-sprint")
+    if handed:
+        parts.append(f"−{len(handed)} handed off")
+    changes = " · ".join(parts) if parts else "no changes mid-sprint"
     n = len(t["carry"])
     carry = (
         f"{n} planned work item{'' if n == 1 else 's'} carried over"
@@ -788,11 +790,9 @@ def _dm_team(t: dict) -> str:
     r = t.get("rest")
     if r is None:
         message = (
-            "No closed sprint available for comparison."
-            if t.get("missing")
-            else "No other delivered work items in this team's areas."
+            str(t["missing"]) if t.get("missing") else "No other delivered work items in this team's areas."
         )
-        parts.append(_tag("p", message, "note"))
+        parts.append(_tag("p", escape(message), "note"))
     else:
         life = t.get("ours_lifetime") or t["cycle"]
         ours_wait = life["waiting_share"] if "waiting_share" in life else t["waiting_share"]

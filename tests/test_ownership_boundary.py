@@ -188,6 +188,7 @@ class ScenarioMatrixTests(unittest.TestCase):
         self.assertIsNone(res["build"]["median"])
         self.assertIsNone(res["flow"])
         self.assertEqual(res["notices"], [])
+        self.assertEqual([(w["id"], w["disposition"]) for w in res["worked_items"]], [(1, "reviewed")])
 
     def test_scenario_06_blame_dump_in_protected_state_no_build_or_unassigned(self):
         cases = [
@@ -264,7 +265,10 @@ class ScenarioMatrixTests(unittest.TestCase):
         )
         res, t = run_s29(b)
         self.assertFalse(t.owned_delivered(t.hist[1]))
-        self.assertEqual((res["planned"], res["removed"], res["delivered"], res["carry"]), ([1], [1], [], []))
+        self.assertEqual(
+            (res["planned"], res["removed"], res["handed_off"], res["delivered"], res["carry"]),
+            ([1], [], [1], [], []),
+        )
         self.assertIsNone(res["build"]["median"])
         self.assertEqual([(n["id"], n["kind"]) for n in res["notices"]], [(1, "external_handoff_away")])
 
@@ -338,9 +342,12 @@ class ScenarioMatrixTests(unittest.TestCase):
         )
         res, t = run_s29(b)
         self.assertFalse(t.ours_open(t.hist[1], t.instants(b.sprints[0])[2]))
-        self.assertEqual((res["planned"], res["removed"], res["carry"]), ([1], [1], []))
+        self.assertEqual(
+            (res["planned"], res["removed"], res["handed_off"], res["carry"]), ([1], [], [1], [])
+        )
         self.assertEqual(res["people"][0]["in_progress"], [])
-        self.assertNotEqual(res["status"]["colour"], "RED")
+        self.assertEqual(res["status"]["colour"], "AMBER")
+        self.assertIn("0% of planned work items delivered", res["status"]["reason"])
         self.assertEqual([(n["id"], n["kind"]) for n in res["notices"]], [(1, "external_handoff_away")])
 
     def test_scenario_12a_open_waiting(self):
@@ -1021,14 +1028,21 @@ class MathematicalInvariantsTests(unittest.TestCase):
                 planned = set(res["planned"])
                 dp = set(res["delivered_planned"])
                 removed = set(res["removed"])
+                handed_off = set(res["handed_off"])
                 carry = {c["id"] for c in res["carry"]}
 
-                # Invariant 1: Scope conservation.
-                self.assertEqual(dp & removed, set())
-                self.assertEqual(dp & carry, set())
-                self.assertEqual(removed & carry, set())
-                self.assertEqual(dp | removed | carry, planned)
-                self.assertEqual(len(planned), len(dp) + len(removed) + len(carry))
+                # Invariant 1: 4-way Scope conservation.
+                for a, b_set in (
+                    (dp, removed),
+                    (dp, handed_off),
+                    (dp, carry),
+                    (removed, handed_off),
+                    (removed, carry),
+                    (handed_off, carry),
+                ):
+                    self.assertEqual(a & b_set, set())
+                self.assertEqual(dp | removed | handed_off | carry, planned)
+                self.assertEqual(len(planned), len(dp) + len(removed) + len(handed_off) + len(carry))
 
                 # Invariant 2: Witness-backed added & exhaustive disjoint 5-way origins.
                 for item_id in res["added"]:
@@ -1300,17 +1314,22 @@ class ExtraV9CoverageTests(unittest.TestCase):
                 if "AssignedTo] EVER" in q:
                     return {"workItems": [{"id": 20}]}
                 if "[System.Parent] IN" in q:
-                    # Must include query (10), EVER (20), AND known (30)!
-                    return {"workItems": [{"id": 31}]} if "30" in q and "20" in q else {"workItems": []}
+                    # Expand query (10) | EVER (20) first, then unlisted-Bug parent (40), NOT known (30)!
+                    if "10,20" in q and "30" not in q:
+                        return {"workItems": [{"id": 11}]}
+                    if "IN (40)" in q:
+                        return {"workItems": [{"id": 41}]}
+                    return {"workItems": []}
             if "/revisions?" in url:
                 wid = int(re.search(r"workitems/(\d+)/revisions", url).group(1))
                 rev_calls.append(wid)
                 fixtures = {
                     10: ("User Story", "Active", None),
+                    11: ("Task", "Active", 10),
                     20: ("Bug", "Active", 40),  # Unlisted Bug whose parent #40 is outside query/EVER/known!
                     30: ("User Story", "Active", None),
-                    31: ("Task", "Active", 30),  # External child under known Story #30!
                     40: ("User Story", "Active", None),
+                    41: ("Task", "Active", 40),  # Sibling task under unlisted-Bug parent #40!
                 }
                 wt, st, par = fixtures[wid]
                 return {
@@ -1325,7 +1344,7 @@ class ExtraV9CoverageTests(unittest.TestCase):
                                 "System.Reason": "New",
                                 "System.IterationPath": S29_PATH,
                                 "System.AreaPath": "Proj\\Core",
-                                "System.AssignedTo": {"uniqueName": EXT if wid == 31 else MAYA},
+                                "System.AssignedTo": {"uniqueName": EXT if wid in (11, 41) else MAYA},
                                 "System.Parent": par,
                                 "System.Title": f"Item {wid}",
                             },
@@ -1363,12 +1382,14 @@ class ExtraV9CoverageTests(unittest.TestCase):
         data = fetch(client, "Proj\\Core", [MAYA], date(2026, 11, 14), known=[30])
         # Verify microsecond fetched timestamp format.
         self.assertRegex(data["fetched"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
-        # Verify child expansion ran AFTER EVER + known, and unlisted-Bug parent #40 was fetched!
+        # Verify child expansion ran over query|EVER and unlisted-Bug parents (not known), and known #30 refreshed!
         parent_wiql = [q for q in wiql_queries if "[System.Parent] IN" in q]
-        self.assertEqual(len(parent_wiql), 1)
-        self.assertIn("10,20,30", parent_wiql[0])
-        self.assertEqual(sorted(set(rev_calls)), [10, 20, 30, 31, 40])
-        self.assertEqual(sorted({r["id"] for r in data["revisions"]}), [10, 20, 30, 31, 40])
+        self.assertEqual(len(parent_wiql), 2)
+        self.assertIn("10,20", parent_wiql[0])
+        self.assertNotIn("30", parent_wiql[0])
+        self.assertIn("IN (40)", parent_wiql[1])
+        self.assertEqual(sorted(set(rev_calls)), [10, 11, 20, 30, 40, 41])
+        self.assertEqual(sorted({r["id"] for r in data["revisions"]}), [10, 11, 20, 30, 40, 41])
 
     def test_large_multi_child_story_performance(self):
         b = spec_board()
@@ -1545,7 +1566,7 @@ class CodeReviewRegressionTests(unittest.TestCase):
         res, _ = run_s29(b, cfg=spec_config(alfa_count="stories", beta_count="tasks"))
         n1 = [n for n in res["notices"] if n["id"] == 1 and n["kind"] == "roster_handoff"]
         self.assertEqual(len(n1), 1)
-        self.assertIn("(not counted for ALFA)", n1[0]["text"])
+        self.assertIn("(BETA does not count this level)", n1[0]["text"])
         by_id = {w["id"]: w["disposition"] for w in res["worked_items"]}
         self.assertEqual(by_id[2], "reopened (closed)")
         self.assertEqual(by_id[3], "delivered (other sprint)")
@@ -1778,7 +1799,6 @@ class CodeReviewRegressionTests(unittest.TestCase):
                 "id": idx,
                 "sprint": "S29 <alpha>",
                 "sprint_path": S29_PATH,
-                "person": "Maya Brook",
                 "text": f'#{idx} detail <script>&"quote" ({kind})',
             }
             for idx, kind in enumerate(_NOTICE_BADGES, start=1)
@@ -2110,6 +2130,387 @@ class CodeReviewRegressionTests(unittest.TestCase):
 
     def test_every_actionable_badge_kind_is_registered_in_kind_labels(self):
         self.assertLessEqual(set(_BADGES.keys()), set(_KIND_LABELS.keys()))
+
+
+class OptionARefinementTests(unittest.TestCase):
+    def test_c1_proposed_non_test_blocked_backlog_does_not_steal_ownership(self):
+        # (a) 40+ days unassigned New + Blocked, assigned to Maya before/at planning:
+        #     IS in planned, stays ours, fires Waiting > 10d -> RED!
+        b = spec_board()
+        (
+            b.item(1)
+            .at("2026-09-15 09:00", iteration="Proj\\Backlog", assigned=None, state="New", tags=["Blocked"])
+            .at("2026-10-29 09:00", iteration=S29_PATH, assigned=MAYA)
+        )
+        res, t = run_s29(b)
+        self.assertEqual(res["planned"], [1])
+        self.assertEqual([c["id"] for c in res["carry"]], [1])
+        self.assertTrue(t.ours_open(t.hist[1], t.instants(b.sprints[0])[2]))
+        self.assertEqual(res["status"]["colour"], "RED")
+        self.assertIn("waiting (in a waiting state or blocked) for 11 working days", res["status"]["reason"])
+
+        # (a2) Same 40-day unassigned New + Blocked closed via New + Blocked -> In Review -> Closed -> owned_delivered!
+        b_deliv = spec_board()
+        (
+            b_deliv.item(1)
+            .at("2026-09-15 09:00", iteration="Proj\\Backlog", assigned=None, state="New", tags=["Blocked"])
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA)
+            .at("2026-11-05 09:00", state="In Review", tags=[])
+            .at("2026-11-08 09:00", state="Closed")
+        )
+        res_d, t_d = run_s29(b_deliv)
+        self.assertTrue(t_d.owned_delivered(t_d.hist[1]))
+        self.assertEqual((res_d["planned"], res_d["delivered_planned"]), ([1], [1]))
+
+        # (b) 40-day PO-assigned New + Blocked assigned to Maya at planning -> IS in planned!
+        b_po = spec_board()
+        (
+            b_po.item(1)
+            .at("2026-09-15 09:00", iteration="Proj\\Backlog", assigned=EXT, state="New", tags=["Blocked"])
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA)
+        )
+        res_po, _ = run_s29(b_po)
+        self.assertEqual(res_po["planned"], [1])
+
+        # (c) 40-day unassigned New + Blocked NEVER assigned to Maya -> NOT ours!
+        b_none = spec_board()
+        b_none.item(1).at(
+            "2026-09-15 09:00", iteration=S29_PATH, assigned=None, state="New", tags=["Blocked"]
+        )
+        res_none, t_none = run_s29(b_none)
+        self.assertEqual(res_none["planned"], [])
+        self.assertFalse(t_none.ours_open(t_none.hist[1], t_none.instants(b_none.sprints[0])[2]))
+
+    def test_c2_handed_off_split_from_removed_in_scope_and_status(self):
+        # (a) 100% handed-off planned sprint: NOT GREEN, never "All planned work items were removed".
+        b_all = spec_board()
+        for i in range(1, 6):
+            (
+                b_all.item(i)
+                .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+                .at("2026-11-04 09:00", assigned=EXT)
+                .at("2026-11-10 09:00", state="Closed")
+            )
+        res_all, _ = run_s29(b_all)
+        self.assertEqual(res_all["planned"], [1, 2, 3, 4, 5])
+        self.assertEqual(res_all["handed_off"], [1, 2, 3, 4, 5])
+        self.assertEqual(res_all["removed"], [])
+        self.assertNotEqual(res_all["status"]["colour"], "GREEN")
+        self.assertIn("0% of planned work items delivered", res_all["status"]["reason"])
+        self.assertNotIn("All planned work items were removed", res_all["status"]["reason"])
+
+        # (b) 3/5 handed off + 2/5 delivered -> 40% (NOT 100% GREEN); with old carry-over -> RED.
+        b_mix = spec_board()
+        for i in (1, 2):
+            (
+                b_mix.item(i)
+                .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+                .at("2026-11-06 09:00", state="Closed")
+            )
+        for i in (3, 4, 5):
+            (
+                b_mix.item(i)
+                .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+                .at("2026-11-04 09:00", assigned=EXT)
+            )
+        res_mix, _ = run_s29(b_mix)
+        self.assertEqual(res_mix["planned"], [1, 2, 3, 4, 5])
+        self.assertEqual(res_mix["delivered_planned"], [1, 2])
+        self.assertEqual(res_mix["handed_off"], [3, 4, 5])
+        self.assertEqual(res_mix["removed"], [])
+        self.assertEqual(res_mix["status"]["colour"], "AMBER")
+        self.assertIn("40% of planned work items delivered", res_mix["status"]["reason"])
+
+        # With an additional carry-over (age > P85), 2/6 delivered + old carry -> RED!
+        b_mix.item(6).at("2026-10-20 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+        res_red, _ = run_s29(b_mix)
+        self.assertEqual(res_red["status"]["colour"], "RED")
+
+        # (c) Genuine scope cuts stay in removed; 4-way partition + _scope HTML shows −N handed off.
+        b_cut = spec_board()
+        # 1: delivered_planned
+        b_cut.item(1).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active").at(
+            "2026-11-06 09:00", state="Closed"
+        )
+        # 2: carry
+        b_cut.item(2).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+        # 3: handed_off (open with BETA)
+        b_cut.item(3).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active").at(
+            "2026-11-04 09:00", assigned=LENA
+        )
+        # 4: removed (cut)
+        b_cut.item(4).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active").at(
+            "2026-11-04 09:00", state="Closed", reason="Cut"
+        )
+        # 5: removed (backlog return)
+        b_cut.item(5).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active").at(
+            "2026-11-04 09:00", iteration="Proj\\Backlog", assigned=None
+        )
+        # 6: removed (retyped Story -> Task)
+        retyped = b_cut.item(6).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+        retyped.type = "Task"
+        retyped.at("2026-11-04 09:00")
+        res_cut, _ = run_s29(b_cut)
+        self.assertEqual(res_cut["planned"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(res_cut["delivered_planned"], [1])
+        self.assertEqual([c["id"] for c in res_cut["carry"]], [2])
+        self.assertEqual(res_cut["handed_off"], [3])
+        self.assertEqual(res_cut["removed"], [4, 5, 6])
+        html = render_manager("S29", [res_cut], datetime(2026, 11, 14, 9, 0, tzinfo=UTC))
+        self.assertIn("+0 added / −3 removed mid-sprint · −1 handed off", html)
+
+    def test_c3_rollover_safe_period_containers_and_case_insensitive_iteration_root(self):
+        # 1. FY26 -> FY27 carry-over without config, plus H1/H2, 2026-27, Release 1.
+        b_fy = (
+            Board("UTC")
+            .sprint("S26", "2026-12-14", "2026-12-25", path="Proj\\TeamA\\FY26\\S26")
+            .sprint("S1", "2026-12-28", "2027-01-08", path="Proj\\TeamA\\FY27\\S1")
+            .sprint("S2", "2027-01-11", "2027-01-22", path="Proj\\TeamA\\2026-27\\H1\\Release 1\\S2")
+        )
+        (
+            b_fy.item(1)
+            .at("2026-12-14 09:00", iteration="Proj\\TeamA\\FY26\\S26", assigned=MAYA, state="Active")
+            .at("2026-12-24 09:00", iteration="Proj\\TeamA\\FY27\\S1")
+            .at("2027-01-07 09:00", iteration="Proj\\TeamA\\2026-27\\H1\\Release 1\\S2")
+        )
+        obs = to_us(datetime(2027, 1, 25, 0, 0, tzinfo=UTC))
+        cfg = spec_config()
+        sprints = team_sprints(b_fy.cache(), cfg, PEOPLE, "ALFA", obs_end=obs)
+        self.assertEqual(
+            [s["path"] for s in sprints],
+            [
+                "Proj\\TeamA\\FY26\\S26",
+                "Proj\\TeamA\\FY27\\S1",
+                "Proj\\TeamA\\2026-27\\H1\\Release 1\\S2",
+            ],
+        )
+        r_s26 = team_sprint(b_fy.cache(), cfg, PEOPLE, "ALFA", b_fy.sprints[0], Notes(), {}, obs_end=obs)
+        self.assertEqual([c["id"] for c in r_s26["carry"]], [1])
+
+        # 2. Wave1 -> Wave2 carry-over with pinned case-insensitive iteration_root "proj\\teama".
+        b_wave = (
+            Board("UTC")
+            .sprint("W1S1", "2026-10-19", "2026-10-30", path="Proj\\TeamA\\Wave1\\S1")
+            .sprint("W2S1", "2026-11-02", "2026-11-13", path="Proj\\TeamA\\Wave2\\S1")
+            .sprint("TeamB S1", "2026-10-19", "2026-10-30", path="Proj\\TeamB\\S1")
+        )
+        (
+            b_wave.item(1)
+            .at("2026-10-19 09:00", iteration="Proj\\TeamA\\Wave1\\S1", assigned=MAYA, state="Active")
+            .at("2026-10-29 09:00", iteration="Proj\\TeamA\\Wave2\\S1")
+        )
+        cfg_wave = spec_config()
+        cfg_wave.teams["ALFA"]["iteration_root"] = "proj\\teama"
+        wave_sprints = team_sprints(b_wave.cache(), cfg_wave, PEOPLE, "ALFA", obs_end=OBS_END_S29)
+        self.assertEqual(
+            [s["path"] for s in wave_sprints],
+            ["Proj\\TeamA\\Wave1\\S1", "Proj\\TeamA\\Wave2\\S1"],
+        )
+        r_w1 = team_sprint(
+            b_wave.cache(), cfg_wave, PEOPLE, "ALFA", b_wave.sprints[0], Notes(), {}, obs_end=OBS_END_S29
+        )
+        self.assertEqual([c["id"] for c in r_w1["carry"]], [1])
+
+    def test_c4_credit_reclaimed_seam_emits_external_handoff_ours_notice(self):
+        b = (
+            Board("UTC")
+            .sprint("S28", "2026-10-19", "2026-10-30", path="Proj\\S28")
+            .sprint("S29", "2026-11-02", "2026-11-13", path=S29_PATH)
+        )
+        # Maya builds 5d in S28 (Oct 25..Oct 30), Ext takes Active Oct 30 09:00, moves to S29, closes Nov 2 12:00.
+        # Maya 5d > Ext 3.125d -> ours_open False at t1_S28 and throughout [s0_S29, ev), owned_delivered True in S29!
+        (
+            b.item(1)
+            .at("2026-10-19 09:00", iteration="Proj\\S28", assigned=MAYA, state="New")
+            .at("2026-10-25 09:00", state="Active")
+            .at("2026-10-30 09:00", iteration=S29_PATH, assigned=EXT)
+            .at("2026-11-02 12:00", state="Closed")
+        )
+        cfg = spec_config()
+        data = b.cache()
+        r28 = team_sprint(data, cfg, PEOPLE, "ALFA", b.sprints[0], Notes(), {}, obs_end=OBS_END_S29)
+        self.assertEqual(r28["handed_off"], [1])
+        self.assertEqual([(n["id"], n["kind"]) for n in r28["notices"]], [(1, "external_handoff_away")])
+        r29 = team_sprint(data, cfg, PEOPLE, "ALFA", b.sprints[1], Notes(), {}, obs_end=OBS_END_S29)
+        self.assertEqual(r29["delivered"], [1])
+        self.assertEqual([(n["id"], n["kind"]) for n in r29["notices"]], [(1, "external_handoff_ours")])
+        self.assertIn("build-time majority", r29["notices"][0]["text"])
+        self.assertNotIn("person", r29["notices"][0])
+
+    def test_pr3_pre_sprint_handoff_does_not_spam_later_sprint_notice(self):
+        b = (
+            Board("UTC")
+            .sprint("S27", "2026-10-05", "2026-10-16", path="Proj\\S27")
+            .sprint("S28", "2026-10-19", "2026-10-30", path="Proj\\S28")
+            .sprint("S29", "2026-11-02", "2026-11-13", path=S29_PATH)
+        )
+        (
+            b.item(1)
+            .at("2026-10-06 09:00", iteration="Proj\\S27", assigned=MAYA, state="Active")
+            .at("2026-10-07 09:00", assigned=EXT)
+            .at("2026-11-05 09:00", iteration=S29_PATH, state="Closed")
+        )
+        cfg = spec_config()
+        data = b.cache()
+        r27 = team_sprint(data, cfg, PEOPLE, "ALFA", b.sprints[0], Notes(), {}, obs_end=OBS_END_S29)
+        r29 = team_sprint(data, cfg, PEOPLE, "ALFA", b.sprints[2], Notes(), {}, obs_end=OBS_END_S29)
+        self.assertEqual([(n["id"], n["kind"]) for n in r27["notices"]], [(1, "external_handoff_away")])
+        self.assertEqual(r29["notices"], [])
+
+    def test_minor_fixes_dm_missing_reason_and_closed_story_active_child_stale(self):
+        # 1. render_dm shows actual t["missing"] reason alongside running sprint.
+        t_miss = {
+            "team": "BETA",
+            "missing": "No settled sprint: S29 ends after cached board data.",
+            "actions": {"people": [], "rows": [], "current": None, "running_pending_note": "Pending."},
+        }
+        html = render_dm("S29", [t_miss], datetime(2026, 11, 14, 9, 0, tzinfo=UTC))
+        self.assertIn("No settled sprint: S29 ends after cached board data.", html)
+        self.assertNotIn("No closed sprint available for comparison.", html)
+
+        # 2. Closed-sprint No movement fires on Proposed Story with stale Active child task (aligned with _running).
+        b = spec_board()
+        b.item(1).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="New")
+        b.item(10, "Task", parent=1).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+        res, _ = run_s29(b)
+        stale_flags = [a for a in res["attention"] if a["kind"] == "stale" and a["id"] == 1]
+        self.assertEqual(len(stale_flags), 1)
+        for n in res["notices"]:
+            self.assertNotIn("person", n)
+
+    def test_property_noop_revision_insertion_invariance(self):
+        rng = random.Random(20261129)  # noqa: S311
+        cfg = spec_config()
+        states = [
+            ("New", "Proposed", []),
+            ("Active", "InProgress", []),
+            ("In Review", "InProgress", []),
+            ("In QA", "InProgress", []),
+            ("On Hold", "InProgress", []),
+            ("Active", "InProgress", ["Blocked"]),
+            ("Closed", "Completed", []),
+        ]
+        actors = [MAYA, EXT, LENA, QA, None]
+        iters = ["Proj\\S28", S29_PATH, "Proj\\Backlog"]
+        for trial in range(15):
+            b = (
+                Board("UTC")
+                .sprint("S28", "2026-10-19", "2026-10-30", path="Proj\\S28")
+                .sprint("S29", "2026-11-02", "2026-11-13", path=S29_PATH)
+            )
+            for item_id in range(1, 5):
+                wtype = "Task" if item_id == 4 else "User Story"
+                parent = 1 if item_id == 4 else None
+                it = b.item(item_id, wtype, parent=parent)
+                cur = datetime(2026, 10, 20, 9, 0, tzinfo=UTC) + timedelta(hours=rng.randint(0, 48))
+                for _ in range(rng.randint(2, 6)):
+                    st, cat, tags = rng.choice(states)
+                    it.at(
+                        cur.strftime("%Y-%m-%d %H:%M"),
+                        iteration=rng.choice(iters),
+                        assigned=rng.choice(actors),
+                        state=st,
+                        category=cat,
+                        tags=tags,
+                    )
+                    cur += timedelta(hours=rng.randint(4, 60))
+                    if cur >= datetime(2026, 11, 13, 20, 0, tzinfo=UTC):
+                        break
+            base_data = b.cache(fetched="2026-11-14T00:00:00Z")
+            mut_revs = []
+            by_id: dict[int, list[dict]] = {}
+            for r in base_data["revisions"]:
+                by_id.setdefault(r["id"], []).append(dict(r))
+            for item_id in sorted(by_id):
+                rows = by_id[item_id]
+                out_rows = []
+                rev_no = 1
+                for idx, row in enumerate(rows):
+                    r_copy = dict(row, rev=rev_no)
+                    out_rows.append(r_copy)
+                    rev_no += 1
+                    t_cur = to_us(datetime.fromisoformat(row["changed"].replace("Z", "+00:00")))
+                    t_nxt = (
+                        to_us(datetime.fromisoformat(rows[idx + 1]["changed"].replace("Z", "+00:00")))
+                        if idx + 1 < len(rows)
+                        else OBS_END_S29
+                    )
+                    if t_cur + 1 < t_nxt and rng.random() < 0.7:
+                        noop = dict(
+                            row, rev=rev_no, changed=from_us(t_cur + 1).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                        )
+                        out_rows.append(noop)
+                        rev_no += 1
+                mut_revs.extend(out_rows)
+            mut_data = dict(base_data, revisions=mut_revs)
+            base_res = team_sprint(
+                base_data, cfg, PEOPLE, "ALFA", b.sprints[1], Notes(), {}, obs_end=OBS_END_S29
+            )
+            mut_res = team_sprint(
+                mut_data, cfg, PEOPLE, "ALFA", b.sprints[1], Notes(), {}, obs_end=OBS_END_S29
+            )
+            self.assertEqual(mut_res, base_res, f"trial {trial}")
+
+    def test_property_protected_state_qa_po_swap_invariance(self):
+        rng = random.Random(20261130)  # noqa: S311
+        cfg = spec_config()
+        prot_states = [
+            ("In Review", "InProgress", []),
+            ("In QA", "InProgress", []),
+            ("On Hold", "InProgress", []),
+            ("Active", "InProgress", ["Blocked"]),
+        ]
+        swap_actors = (MAYA, QA, EXT, LENA, None)
+        keys = (
+            "planned",
+            "delivered_planned",
+            "added",
+            "removed",
+            "handed_off",
+            "delivered",
+            "carry",
+            "build",
+            "flow",
+            "cycle",
+            "first_pass",
+            "status",
+        )
+        for trial in range(15):
+            prot_steps = [
+                (
+                    rng.choice(prot_states),
+                    rng.randint(6, 48),
+                )
+                for _ in range(rng.randint(1, 3))
+            ]
+            build_hrs = rng.randint(4, 24)
+            close_it = rng.choice([True, False])
+            baseline = None
+            for who in swap_actors:
+                b = spec_board()
+                cur = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
+                it = b.item(1).at(
+                    cur.strftime("%Y-%m-%d %H:%M"), iteration=S29_PATH, assigned=MAYA, state="Active"
+                )
+                cur += timedelta(hours=build_hrs)
+                for (st, cat, tags), hrs in prot_steps:
+                    it.at(
+                        cur.strftime("%Y-%m-%d %H:%M"),
+                        iteration=S29_PATH,
+                        assigned=who,
+                        state=st,
+                        category=cat,
+                        tags=tags,
+                    )
+                    cur += timedelta(hours=hrs)
+                if close_it and cur < datetime(2026, 11, 13, 22, 0, tzinfo=UTC):
+                    it.at(cur.strftime("%Y-%m-%d %H:%M"), state="Closed", category="Completed", tags=[])
+                res, _ = run_s29(b, cfg=cfg)
+                proj = {k: res[k] for k in keys}
+                if baseline is None:
+                    baseline = proj
+                else:
+                    self.assertEqual(proj, baseline, f"trial {trial} swap {who}")
 
 
 if __name__ == "__main__":

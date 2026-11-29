@@ -323,15 +323,17 @@ def fetch(
     `today`, the `known` (cached) items, direct children of those merged items, and parent items
     of unlisted Bugs (to resolve Bug counting level); raises AdoError when nothing comes back.
     "requested" lists every id asked for, for save_cache."""
+    started = datetime.now(UTC)
     since = date.fromordinal(today.toordinal() - history_days)
     query_ids = set(client.query_ids(query, since))
-    ids = set(query_ids)
+    ever_ids: set[int] = set()
     scope = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND "
     for chunk in _chunks(sorted(emails), 20):
         ever = " OR ".join(f"[System.AssignedTo] EVER '{lit(e)}'" for e in chunk)
-        ids.update(client.wiql(f"{scope}[System.ChangedDate] >= '{since.isoformat()}' AND ({ever})"))
-    ids |= set(known)
-    for chunk in _chunks(sorted(ids)):
+        ever_ids.update(client.wiql(f"{scope}[System.ChangedDate] >= '{since.isoformat()}' AND ({ever})"))
+    expand_roots = query_ids | ever_ids
+    ids = set(expand_roots) | set(known)
+    for chunk in _chunks(sorted(expand_roots)):
         ids.update(client.wiql(scope + f"[System.Parent] IN ({','.join(map(str, chunk))})"))
     bug_parents: list[int] = []
     with ThreadPoolExecutor(WORKERS) as pool:
@@ -342,18 +344,23 @@ def fetch(
             )
         levels = client.levels()
         if "Bug" not in set(levels.get("stories") or ()) | set(levels.get("tasks") or ()):
-            bug_parents = sorted(
-                {
-                    p
-                    for r in raws
-                    if (f := r.get("fields") or {}).get("System.WorkItemType") == "Bug"
-                    and isinstance(p := f.get("System.Parent"), int)
-                    and p not in ids
-                }
-            )
+            all_bug_parents = {
+                p
+                for r in raws
+                if (f := r.get("fields") or {}).get("System.WorkItemType") == "Bug"
+                and isinstance(p := f.get("System.Parent"), int)
+            }
+            bug_parents = sorted(all_bug_parents - ids)
             if bug_parents:
                 ids.update(bug_parents)
                 raws.extend(r for revs in pool.map(client.revisions, bug_parents) for r in revs)
+            expand_bp = sorted((all_bug_parents - expand_roots) & {r["id"] for r in raws})
+            extra_kids: set[int] = set()
+            for chunk in _chunks(expand_bp):
+                extra_kids.update(client.wiql(scope + f"[System.Parent] IN ({','.join(map(str, chunk))})"))
+            if new_kids := sorted(extra_kids - ids):
+                ids.update(new_kids)
+                raws.extend(r for revs in pool.map(client.revisions, new_kids) for r in revs)
     types = sorted(
         {t for r in raws for t in [(r.get("fields") or {}).get("System.WorkItemType")] if isinstance(t, str)}
     )
@@ -393,7 +400,7 @@ def fetch(
     iterations.sort(key=lambda i: (i["start"], i["path"]))
     parents = client.titles(sorted({r["parent"] for r in rows if r["parent"] is not None}))
     data = {
-        "fetched": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "fetched": started.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "levels": levels,
         "iterations": iterations,
         "revisions": rows,

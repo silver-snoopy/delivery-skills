@@ -27,7 +27,7 @@ from ledger.xlsx import match_name, read_vacations, resolve_name
 
 WAITING_WORDS = ("review", "qa", "test", "accept", "wait", "blocked", "verify", "uat")
 HOLD_WORDS = ("hold", "blocked", "impeded")
-TEST_WORDS = ("qa", "test", "review", "verify", "uat", "accept", "resolved")
+TEST_WORDS = ("qa", "test", "verify", "uat", "accept", "resolved")
 TASKS_FACTOR = 5
 TEAM_FILE = "team.csv"
 JOINED_MARGIN = 30
@@ -152,7 +152,7 @@ def suggest(
     test = [
         s
         for s in names
-        if states[s] in ("InProgress", "Resolved") and any(w in s.lower() for w in TEST_WORDS)
+        if states[s] in ("Proposed", "InProgress", "Resolved") and any(w in s.lower() for w in TEST_WORDS)
     ]
     closures = {
         (r["id"], r["reason"]) for r in data["revisions"] if r["category"] in ("Completed", "Removed")

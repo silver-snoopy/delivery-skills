@@ -1678,6 +1678,233 @@ class RunReportTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("nobody@vendor.example", out)
 
+    def test_report_missing_team_late_grace_days_in_mixed_footnote(self):
+        self.edit("team.csv", lambda t: t + "Nadia Kern,nadia@vendor.example,GAMMA,,,1\n")
+
+        def add_grace(raw_text):
+            data = json.loads(raw_text)
+            data["late_grace_days"] = 1
+            data["teams"]["GAMMA"] = {"count": "stories", "late_grace_days": 2}
+            return json.dumps(data)
+
+        self.edit("config.json", add_grace)
+        code, out = self.run_cli("report", "--offline", "--today", "2026-11-13")
+        self.assertEqual(code, 0, out)
+        with open(
+            os.path.join(self.d, "reports", "sprint-29", "manager_2026-11-13.html"), encoding="utf-8"
+        ) as f:
+            page = text(f.read())
+        self.assertIn(
+            "Late = closed after its sprint end date beyond the team's grace window "
+            "(ALFA: 1 working day; BETA: 1 working day; GAMMA: 2 working days).",
+            page,
+        )
+
+    def test_report_and_person_settle_at_t1_before_grace_expires(self):
+        # Sprint 29 ends Sat 2026-11-07; t1 in Europe/Zurich (CET +01) is 2026-11-07T23:00:00Z.
+        # With late_grace_days=1 (Mon 2026-11-09 grace, cutoff 2026-11-09T23:00:00Z), a cache
+        # fetched at exact t1 still settles Sprint 29 for both `report` and `person`.
+        self.edit("config.json", lambda raw: json.dumps({**json.loads(raw), "late_grace_days": 1}))
+        cache_path = os.path.join(self.d, CACHE_FILE)
+        with open(cache_path, encoding="utf-8") as f:
+            cache = json.load(f)
+        cache["fetched"] = "2026-11-07T23:00:00Z"
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+
+        code, out = self.run_cli("report", "--offline", "--today", "2026-11-09")
+        self.assertEqual(code, 0, out)
+        self.assertIn("sprint: Sprint 29", out)
+        self.assertNotIn("ended after cached board data", out)
+
+        pcode, pout = self.run_cli("person", MAYA, "--offline", "--today", "2026-11-09")
+        self.assertEqual(pcode, 0, pout)
+        self.assertNotIn("ended after cached board data", pout)
+        with open(os.path.join(self.d, "people", "person_Maya_Brook_2026-11-09.html"), encoding="utf-8") as f:
+            self.assertIn("Sprint 29", text(f.read()))
+
+
+class LateGraceRenderTest(unittest.TestCase):
+    def test_late_footnote_default_uniform_mixed_missing_unnamed_escaping_and_non_coercion(self):
+        from ledger.render import _footnote
+
+        legacy = "Late = any delivered work item closed after its sprint end date."
+        base_none = _footnote(False)
+        base_empty = _footnote(False, [])
+        base_default = _footnote(False, [{"team": "ALFA", "late_grace_days": 0}])
+        base_omitted = _footnote(False, [{"team": "ALFA"}])
+        self.assertIn(legacy, base_none)
+        self.assertEqual(base_none, base_empty)
+        self.assertEqual(base_none, base_default)
+        self.assertEqual(base_none, base_omitted)
+
+        # Invalid or out-of-range payload values are NOT coerced and fall back to legacy 0.
+        for bad in (True, False, "1", -1, 1.5, None, 366):
+            with self.subTest(bad=bad):
+                self.assertEqual(_footnote(False, [{"team": "ALFA", "late_grace_days": bad}]), base_none)
+
+        # Uniform N > 0 (singular and plural)
+        self.assertIn(
+            "Late = closed after the last day of the grace window (1 working day after its sprint end date).",
+            _footnote(False, [{"team": "ALFA", "late_grace_days": 1}]),
+        )
+        self.assertIn(
+            "Late = closed after the last day of the grace window (2 working days after its sprint end date).",
+            _footnote(
+                False,
+                [
+                    {"team": "ALFA", "late_grace_days": 2},
+                    {"team": "BETA", "late_grace_days": 2},
+                ],
+            ),
+        )
+
+        # Mixed reporting + missing team
+        mixed = _footnote(
+            False,
+            [
+                {"team": "ALFA", "late_grace_days": 1},
+                {"team": "BETA", "missing": "No sprint", "late_grace_days": 0},
+            ],
+        )
+        self.assertIn(
+            "Late = closed after its sprint end date beyond the team's grace window "
+            "(ALFA: 1 working day; BETA: none).",
+            mixed,
+        )
+
+        # HTML-special team name escaped once in mixed footnote
+        escaped = _footnote(
+            False,
+            [
+                {"team": "A&B <1>", "late_grace_days": 2},
+                {"team": "BETA", "late_grace_days": 0},
+            ],
+        )
+        self.assertIn(
+            "Late = closed after its sprint end date beyond the team's grace window "
+            "(A&amp;B &lt;1&gt;: 2 working days; BETA: none).",
+            escaped,
+        )
+        self.assertNotIn("A&B <1>", escaped)
+
+        # Unnamed mixed entry falls back to generic sentence
+        generic = (
+            "Late = closed after its sprint end date beyond each team's configured working-day grace window."
+        )
+        self.assertIn(
+            generic,
+            _footnote(False, [{"team": "", "late_grace_days": 1}, {"team": "BETA", "late_grace_days": 0}]),
+        )
+        self.assertIn(
+            generic,
+            _footnote(False, [{"late_grace_days": 1}, {"team": "BETA", "late_grace_days": 0}]),
+        )
+
+        # All-missing teams (uniform and mixed)
+        all_missing_uniform = _footnote(
+            False,
+            [
+                {"team": "ALFA", "missing": "No sprint", "late_grace_days": 1},
+                {"team": "BETA", "missing": "No sprint", "late_grace_days": 1},
+            ],
+        )
+        self.assertIn(
+            "Late = closed after the last day of the grace window (1 working day after its sprint end date).",
+            all_missing_uniform,
+        )
+        all_missing_mixed = _footnote(
+            False,
+            [
+                {"team": "ALFA", "missing": "No sprint", "late_grace_days": 1},
+                {"team": "BETA", "missing": "No sprint", "late_grace_days": 0},
+            ],
+        )
+        self.assertIn("(ALFA: 1 working day; BETA: none).", all_missing_mixed)
+
+    def test_render_manager_hides_late_column_when_within_grace_and_dm_byte_identical(self):
+        b = Board().sprint("Sprint 29", "2026-10-26", "2026-11-06")
+        b.item(101, title="Monday close").at(
+            "2026-10-26 09:00", iteration="Proj\\Sprint 29", assigned=MAYA, state="Active"
+        ).at("2026-11-09 09:00", state="Closed")
+        data = b.cache()
+        sprint = data["iterations"][0]
+
+        def render_pair(grace: int):
+            cfg = Config(
+                timezone="Europe/Zurich",
+                waiting_states=["Ready for QA"],
+                teams={"ALFA": {"count": "stories"}},
+                late_grace_days=grace,
+            )
+            res = team_sprint(data, cfg, PEOPLE, "ALFA", sprint, Notes(), {}, today=date(2026, 11, 13))
+            res["actions"] = team_actions(data, cfg, PEOPLE, "ALFA", res, None, date(2026, 11, 13), {})
+            return (
+                render_manager("Sprint 29", [res], GEN, "2026-11-13 08:00 CET"),
+                render_dm("Sprint 29", [res], GEN, "2026-11-13 08:00 CET"),
+            )
+
+        mgr0, dm0 = render_pair(0)
+        mgr1, dm1 = render_pair(1)
+
+        self.assertIn("Delivered items (1, 1 late)", mgr0)
+        self.assertIn("<th>Late</th>", mgr0)
+        self.assertIn('<span class="chip amber">Late</span>', mgr0)
+        self.assertIn("Late = any delivered work item closed after its sprint end date.", mgr0)
+
+        self.assertIn("Delivered items (1)", mgr1)
+        self.assertNotIn("1 late", mgr1)
+        self.assertNotIn("<th>Late</th>", mgr1)
+        self.assertNotIn('<span class="chip amber">Late</span>', mgr1)
+        self.assertIn(
+            "Late = closed after the last day of the grace window (1 working day after its sprint end date).",
+            mgr1,
+        )
+        self.assertEqual(dm0, dm1)
+
+    def test_render_manager_shared_roster_mixed_grace_chips(self):
+        b = Board().sprint("Sprint 29", "2026-10-26", "2026-11-06")
+        # Shared roster item #101 closes Mon 2026-11-09 (inside grace=1 for ALFA, Late for BETA grace=0).
+        b.item(101, title="Shared checkout").at(
+            "2026-10-26 09:00", iteration="Proj\\Sprint 29", assigned=MAYA, state="Active"
+        ).at("2026-11-08 09:00", assigned=LENA, state="Active").at("2026-11-09 10:00", state="Closed")
+        # ALFA-only item #102 closes Tue 2026-11-10 (still Late under grace=1).
+        b.item(102, title="Late tax rule").at(
+            "2026-10-26 09:00", iteration="Proj\\Sprint 29", assigned=IVAN, state="Active"
+        ).at("2026-11-10 10:00", state="Closed")
+        data = b.cache()
+        sprint = data["iterations"][0]
+        cfg = Config(
+            timezone="Europe/Zurich",
+            waiting_states=["Ready for QA"],
+            teams={
+                "ALFA": {"count": "stories", "late_grace_days": 1},
+                "BETA": {"count": "stories", "late_grace_days": 0},
+            },
+        )
+        res = [
+            team_sprint(data, cfg, PEOPLE, tm, sprint, Notes(), {}, today=date(2026, 11, 13))
+            for tm in ("ALFA", "BETA")
+        ]
+        html = render_manager("Sprint 29", res, GEN, "2026-11-13 08:00 CET")
+        alfa_card, beta_card = html.split('<article class="squad">')[1:3]
+        # ALFA (grace=1): #101 unchipped, #102 still chipped
+        self.assertIn("Delivered items (2, 1 late)", alfa_card)
+        self.assertIn("Shared checkout", alfa_card)
+        self.assertIn("Late tax rule", alfa_card)
+        self.assertEqual(alfa_card.count('<span class="chip amber">Late</span>'), 1)
+        row_101_alfa = next(r for r in alfa_card.split("<tr>") if "Shared checkout" in r)
+        row_102_alfa = next(r for r in alfa_card.split("<tr>") if "Late tax rule" in r)
+        self.assertNotIn("chip amber", row_101_alfa)
+        self.assertIn('<span class="chip amber">Late</span>', row_102_alfa)
+        # BETA (grace=0): shared #101 IS chipped
+        self.assertIn("Delivered items (1, 1 late)", beta_card)
+        row_101_beta = next(r for r in beta_card.split("<tr>") if "Shared checkout" in r)
+        self.assertIn('<span class="chip amber">Late</span>', row_101_beta)
+        # Mixed footnote + shared-roster deduplication notice both present
+        self.assertIn("(ALFA: 1 working day; BETA: none).", html)
+        self.assertIn("do not sum delivered totals", html)
+
 
 if __name__ == "__main__":
     unittest.main()

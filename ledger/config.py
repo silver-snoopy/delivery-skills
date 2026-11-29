@@ -27,12 +27,13 @@ DEFAULT_NOT_DELIVERED = [
 ]
 DEFAULT_MANAGER_METRICS = ("planned", "delivered", "throughput", "build_time", "first_pass")
 KNOWN_METRICS = (*DEFAULT_MANAGER_METRICS, "po_satisfaction")
-_TEAM_KEYS = {"count", "metrics", "show_flow", "iteration_root"}
+_TEAM_KEYS = {"count", "metrics", "show_flow", "iteration_root", "late_grace_days"}
 _PERIOD_SEG = re.compile(
     r"^(?:\d{4}(?:[-_/]\d{2,4})?|FY\d{2,4}|Q[1-4]|H[12]|PI[-_ ]?\d+|Release[-_ ]?\d+)$",
     re.I,
 )
 MAX_SPRINT_DAYS = 42
+MAX_LATE_GRACE_DAYS = 365
 CONFIG_FILE = "config.json"
 TEAM_COLUMNS = ["name", "email", "team", "joined", "left", "allocation"]
 
@@ -132,6 +133,7 @@ class TeamConfig(TypedDict, total=False):
     metrics: list[str]
     show_flow: bool
     iteration_root: str
+    late_grace_days: int
 
 
 @dataclass
@@ -156,6 +158,11 @@ class Config:
     history_days: int = 200
     theme: str = ""
     theme_reports: list[str] = field(default_factory=lambda: list(DEFAULT_THEME_REPORTS))
+    late_grace_days: int = 0
+
+
+def valid_late_grace_days(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_LATE_GRACE_DAYS
 
 
 def _check_list(value: Any, known: tuple[str, ...], where: str, noun: str) -> None:
@@ -187,6 +194,12 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
     _check_list(cfg.theme_reports, KNOWN_THEME_REPORTS, "theme_reports", "report")
     if not isinstance(cfg.show_flow, bool):
         raise ValueError("config.json: show_flow must be a boolean")
+    if not valid_late_grace_days(cfg.late_grace_days):
+        warn(
+            f"config.json: late_grace_days must be a whole number from 0 to {MAX_LATE_GRACE_DAYS} "
+            f"(got {cfg.late_grace_days!r}); using 0"
+        )
+        cfg.late_grace_days = 0
     if not isinstance(cfg.teams, dict):
         raise ValueError("config.json: teams must be an object")
     seen_teams: dict[str, str] = {}
@@ -216,6 +229,12 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
             if not isinstance(ir, str) or not (norm := ir.strip().strip("\\")):
                 raise ValueError(f"config.json: team {team} iteration_root must be a non-empty string")
             entry["iteration_root"] = norm
+        if "late_grace_days" in entry and not valid_late_grace_days(entry["late_grace_days"]):
+            warn(
+                f"config.json: team {team} late_grace_days must be a whole number from 0 to {MAX_LATE_GRACE_DAYS} "
+                f"(got {entry['late_grace_days']!r}); ignoring override"
+            )
+            del entry["late_grace_days"]
     local_tz(cfg.timezone)
     return cfg
 
@@ -247,6 +266,13 @@ def metrics_of(cfg: Config, team: str) -> list[str]:
 
 def show_flow_of(cfg: Config, team: str) -> bool:
     return team_value(cfg.teams, team, {}).get("show_flow", cfg.show_flow)
+
+
+def late_grace_days_of(cfg: Config, team: str) -> int:
+    entry = team_value(cfg.teams, team, {})
+    if "late_grace_days" in entry and valid_late_grace_days(entry["late_grace_days"]):
+        return entry["late_grace_days"]
+    return cfg.late_grace_days if valid_late_grace_days(cfg.late_grace_days) else 0
 
 
 def iteration_root_of(cfg: Config, team: str) -> str | None:

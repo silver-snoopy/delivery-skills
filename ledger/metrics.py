@@ -21,6 +21,7 @@ from ledger.config import (
     carry_reasons,
     count_of,
     iteration_root_of,
+    late_grace_days_of,
     matches_iteration_root,
     metrics_of,
     root_of_iteration,
@@ -148,6 +149,17 @@ def is_onboarding(person: Person, sprints: list[dict], sprint: dict, n: int) -> 
 def _workdays_after(a: date, b: date) -> int:
     """Mon-Fri days after `a` up to and including `b`."""
     return sum(1 for k in range(1, (b - a).days + 1) if (a + timedelta(days=k)).weekday() < 5)
+
+
+def _add_workdays(d: date, n: int) -> date:
+    """Advance `d` by `n` Mon-Fri working days (0 returns `d`)."""
+    if n <= 0:
+        return d
+    wd = d.weekday()
+    cur = d + timedelta(days=1 if wd < 4 else 7 - wd)
+    weeks, rem = divmod(n - 1, 5)
+    extra = rem + (2 if cur.weekday() + rem >= 5 else 0)
+    return cur + timedelta(days=weeks * 7 + extra)
 
 
 def _working_days(person: Person, start: date, end: date) -> list[date]:
@@ -374,6 +386,7 @@ class _Team:
             else _default_obs_end(data, self.hist, self.tz, extra_us=min_obs_end)
         )
         self.count = count_of(cfg, team)
+        self.late_grace_days = late_grace_days_of(cfg, team)
         self._count_set = set(self.count) if isinstance(self.count, list) else None
         levels = data.get("levels") or {}
         self._stories_types = set(levels.get("stories") or ())
@@ -780,6 +793,11 @@ class _Team:
         start, end = date.fromisoformat(sprint["start"]), date.fromisoformat(sprint["end"])
         return to_us(day_start(start, self.tz)), to_us(day_end(start, self.tz)), to_us(day_end(end, self.tz))
 
+    def late_cutoff(self, sprint: dict) -> int:
+        """Exclusive local-day boundary (UTC microseconds) after which a delivery is Late."""
+        end = date.fromisoformat(sprint["end"])
+        return to_us(day_end(_add_workdays(end, self.late_grace_days), self.tz))
+
     def local_us(self, t_us: int) -> date:
         return from_us(t_us).astimezone(self.tz).date()
 
@@ -986,6 +1004,7 @@ class _Team:
         s0, t0, t1 = self.instants(sprint)
         if until_us is not None:
             t0, t1 = min(t0, until_us), until_us
+        late_cutoff = t1 if until_us is not None or self.late_grace_days == 0 else self.late_cutoff(sprint)
         f: dict[str, list[int]] = {
             k: []
             for k in (
@@ -1044,7 +1063,7 @@ class _Team:
 
             if is_deliv:
                 f["delivered"].append(i)
-                if ev_us is not None and ev_us >= t1:
+                if ev_us is not None and ev_us >= late_cutoff:
                     f["late"].append(i)
             if is_planned:
                 f["planned"].append(i)
@@ -2039,6 +2058,7 @@ def team_sprint(
         "count": ", ".join(t.count) if isinstance(t.count, list) else t.count,
         "manager_metrics": metrics_of(cfg, team),
         "show_flow": show_flow_of(cfg, team),
+        "late_grace_days": t.late_grace_days,
         "sprint": {k: sprint[k] for k in ("name", "path", "start", "end")},
         **{
             k: f[k]
@@ -2479,11 +2499,17 @@ def shared_roster_ids(team_results: list[dict]) -> dict[int, list[str]]:
     for res in team_results:
         if res.get("missing"):
             continue
-        tname = res["team"].upper()
-        for i in (
+        ids = (
             set(res.get("delivered", ()))
             | set(res.get("added", ()))
             | {c["id"] for c in res.get("carry", ())}
-        ):
+        )
+        if not ids:
+            continue
+        name = res.get("team")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("shared_roster_ids: team result with work items requires a team name")
+        tname = name.upper()
+        for i in ids:
             by_id.setdefault(i, set()).add(tname)
     return {i: sorted(ts) for i, ts in sorted(by_id.items()) if len(ts) >= 2}

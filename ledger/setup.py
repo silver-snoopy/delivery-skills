@@ -1,6 +1,7 @@
 """`init`: read the board, suggest teams, join dates and counting levels, write config.json and team.csv."""
 
 import os
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import date
@@ -152,7 +153,8 @@ def suggest(
     test = [
         s
         for s in names
-        if states[s] in ("Proposed", "InProgress", "Resolved") and any(w in s.lower() for w in TEST_WORDS)
+        if states[s] in ("Proposed", "InProgress", "Resolved")
+        and any(re.search(rf"\b{w}", s.lower()) for w in TEST_WORDS)
     ]
     closures = {
         (r["id"], r["reason"]) for r in data["revisions"] if r["category"] in ("Completed", "Removed")

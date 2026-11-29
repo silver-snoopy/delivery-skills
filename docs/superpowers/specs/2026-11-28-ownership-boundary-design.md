@@ -26,7 +26,7 @@ This specification defines four explicit model objects—the **first delivered e
 - **Goals:**
   - Isolate team ownership, clocks, quality, carry-overs, and DM signals to our roster's work—protecting against both blame-dumping and credit-stealing.
   - Eliminate `-0.0` and zero-build pollution in `build_time` by summing integer-microsecond building intervals on a single unified interval grid, returning `None` when unmeasured and `<0.1 day` for genuinely positive sub-precision medians.
-  - Preserve ownership across customer QA/PO reassignments in protected states (`waiting_states`, `hold_states`, `test_states`, `Blocked`), including Proposed-category `test_states` and Story child tasks (while Proposed-category non-test backlog states follow the current assignee when no build or protected time has accrued).
+  - Preserve ownership across customer QA/PO reassignments in protected states (`waiting_states`, `hold_states`, `test_states`, `Blocked`), including Proposed-category `test_states` and Story child tasks (while Proposed-category non-test backlog states with no open active/test children follow the current assignee whenever zero build time exists).
   - Enforce strict, exact accounting invariants with zero hidden loopholes (`|planned| == |delivered_planned| + |carry| + |handed_off| + |removed|`, witness-backed `added`, exhaustive `Delivered items` origins, exact integer-microsecond flow partitioning with deterministic Hamilton rounding).
   - Surface external handoffs, cross-team roster transfers, and zero-build deliveries on `dm_` in a **dedicated non-actionable notice channel** that never triggers `↑` worsening, never crashes `reconcile_notes()`, never alters `Answered` or carry-over `Reason`, and never vanishes under a running sprint.
   - Document every metric in `Input + Rules = Outcome` form, paired with visual diagrams (`docs/diagrams/`) and metamorphic regression tests.
@@ -189,9 +189,10 @@ Build **one** canonical interval index per `(team, item)` up to `obs_end`:
    - Ownership is defined mathematically at **every individual integer microsecond tick `u < obs_end`**, independent of how intervals are subdivided. Let `totals(u + 1)` denote the exact cumulative totals over `(-∞, u + 1)` (including tick `u`'s own 1-microsecond contribution), and `r = state_at(h, u)`:
      - **Closed (`r is None` or `is_closed(r)`):** `False`.
      - **Protected (`is_protected(r)` — precedence 2):**
-       - Evaluate `bo = builder_owned_at_totals(totals(u + 1))`.
-       - If `bo is not None`: return `bo`. *(Always applies whenever `total_build_us > 0` or `total_prot_us > 0` — covering Branch 1 precedence and all non-Proposed protected states plus Proposed-category `test_states`.)*
-       - Else (`bo is None`, which occurs only on Proposed-category non-test protected states such as `New + Blocked` when `total_build_us == 0` and `total_prot_us == 0`): follow the current assignee just like Unprotected Proposed below (open non-closed children assignees, falling back to `r.assigned`).
+       - If `r.category == "Proposed"` and `not is_test(r)` and no open child is active or in test (`not any(is_active(kr) or is_test(kr) for kr in open_kids)`):
+         - If `totals(u + 1).total_build_us > 0`: return `bool(builder_owned_at_totals(totals(u + 1)))` (Branch 1 always takes precedence whenever build time exists).
+         - Else (with zero build time, even if earlier protected time existed): follow the current assignee (`"ours"` among open non-closed children assignees, falling back to `r.assigned`).
+       - Else (non-Proposed protected state, Proposed-category `test_states`, or Proposed parent with open active/test children): return `bool(builder_owned_at_totals(totals(u + 1)))`.
      - **Building (`is_building_state(r)` — precedence 3a):**
        - Let `all_kids = [kr for k in kids_at(h, u) if (kr := state_at(k, u)) is not None]`, `open_kids = [kr for kr in all_kids if not is_closed(kr)]`, `delivered_kids = [kr for kr in all_kids if is_delivered_rev(kr)]`.
        - If `open_kids` is **non-empty**:
@@ -208,7 +209,7 @@ Build **one** canonical interval index per `(team, item)` up to `obs_end`:
        - Let `child_actors = {actor_class(kr.assigned) for kr in open_unprot_kids if kr.assigned}`.
        - Let `actors = child_actors or ({actor_class(r.assigned)} if r.assigned else set())` *(so unassigned `New` child tasks fall back to parent `r.assigned`)*.
        - If `"ours" in actors` -> `True`; else if `actors & {"other_roster", "external"}` -> `False`; else -> `bool(builder_owned_at_totals(totals(u + 1)))`.
-   - **Exact crossing split on `G_0 -> G`:** Because `totals(u + 1)` changes linearly on each base interval `[lo, hi)` of `G_0`, `ours_at_tick(h, u)` can flip at most once inside **any Branch-2 `prot_us`-accumulating interval** (Case B excluding Proposed-category non-test protected states, plus Case A's protected-children subcase, whenever `total_build_us == 0`):
+   - **Exact crossing split on `G_0 -> G`:** Because `totals(u + 1)` changes linearly on each base interval `[lo, hi)` of `G_0`, `ours_at_tick(h, u)` can flip at most once inside **any Branch-2 `prot_us`-accumulating interval** (Case B excluding Proposed-category non-test protected states without active/test open children, plus Case A's protected-children subcase, whenever `total_build_us == 0`):
      - **Rising crossing (`False -> True`):** when `"ours"` is the sole protected actor on `[lo, hi)` and before `lo` we had `deficit = (non_ours_prot_us + unassigned_prot_us) - our_prot_us > 0`:
        - At tick `u = lo + k`, `our_prot` reaches `our_prot(lo) + k + 1`, so `our_prot >= non_ours_prot + unassigned_prot` first holds at `k = deficit - 1`, i.e., **`t_cross = lo + deficit - 1`**.
        - If `deficit == 1`: `t_cross == lo`, so EVERY tick in `[lo, hi)` is `True` (no split).
@@ -257,13 +258,13 @@ All three clocks operate on the **exact same refined grid `G`** (so parent & chi
   - Valid dated iterations satisfy `1 <= (end - start).days + 1 <= 42`. Let **`sprint_at`** be the mapping from each valid sprint iteration path `S.path` to its sprint descriptor (`start`, `end`, `name`, `path`).
   - **Container stripping (`root_of(path)`):** Given a sprint iteration path `P`, strip the sprint leaf and any intermediate **time-period containers** — either dated iterations with duration `> 42` days (Years, Fiscal Years, Half-Years, Quarters, PIs, Releases), OR undated trailing segments matching period container patterns **case-insensitively**:
     - `YYYY` (`^\d{4}$`),
-    - `YYYY-YY` / `YYYY_YYYY` (`^\d{4}[-_]\d{2,4}$`),
+    - `YYYY-YY` / `YYYY_YYYY` / `YYYY/YY` (`^\d{4}[-_/]\d{2,4}$`),
     - `FY26` / `FY2026` (`^FY\d{2,4}$`),
     - `Q1`–`Q4` (`^Q[1-4]$`),
     - `H1`–`H2` (`^H[1-2]$`),
     - `PI-N` (`^PI[-_ ]?\d+$`),
     - `Release N` (`^Release[-_ ]?\d+$`),
-    whose descendant sprints are non-overlapping — to reach the stable team/train iteration root (e.g., `Project\TeamA\FY26\Q4\Sprint 26` and `Project\TeamA\FY27\Q1\Sprint 1` both normalize to `Project\TeamA`).
+    whose descendant sprints are non-overlapping — to reach the stable team/train iteration root (e.g., `Project\TeamA\FY26\Q4\Sprint 26` and `Project\TeamA\FY27\Q1\Sprint 1` both normalize to `Project\TeamA`). *(Known limits: undated compound/dotted labels such as `FY26 Q1`, `2026 Q1`, `CY2026`, or `Release 3.1` are not auto-stripped—pin a 2+ segment `iteration_root` to span them; layouts with the period above the team such as `Project\Release 3\TeamA\Sprint 1` cannot roll over automatically.)*
   - **Case-insensitive `matches_iteration_root(path, cfg_root, derived_root)`:**
     - Optional per-team `"iteration_root"` in `config.json` (inferred during `init` via `root_of(path)` and confirmed by DM). All path comparisons are **case-insensitive**.
     - A **2+ segment** explicit `iteration_root` (e.g., `Project\TeamA`) matches any valid sprint whose path sits beneath it across arbitrary descendant containers (`path` equals `cfg_root` or starts with `cfg_root + "\\"` case-insensitively, or `derived_root` matches `cfg_root` case-insensitively).
@@ -338,7 +339,7 @@ All metrics are evaluated under the single exclusive observation bound `obs_end`
   - **4-way Scope partition (`planned = delivered_planned ⊔ carry ⊔ handed_off ⊔ removed`):**
     1. If `id in delivered_planned`: `id -> delivered_planned`.
     2. Else if `still_open_ours(h, t1)`: `id -> carry`.
-    3. Else if ownership transferred away from our team (still open and counted on `S.path` or `eligible_later` at `t1` under a non-ours owner, OR delivered by a non-ours owner rather than cut/moved to backlog/retyped): `id -> handed_off`.
+    3. Else if ownership transferred away from our team (still open and counted on any valid sprint at `t1` under a non-ours owner, OR delivered in `[s0, t1)` while counted at the delivery event by a non-ours owner rather than cut/moved to backlog/retyped): `id -> handed_off`.
     4. Else (returned to backlog / moved off-sprint, cut via `is_cut`, or retyped away from the team's counted level before `t1`): `id -> removed`.
 - **Outcome:**
   - `Scope` line: `−|removed| removed mid-sprint` alongside `−|handed_off| handed off` (shown whenever `|handed_off| > 0`), and `|carry| planned work item(s) carried over` (or `no planned work items carried over`).

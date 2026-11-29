@@ -502,9 +502,9 @@ class _Team:
                 and not is_test(r, te)
                 and not any(is_active(kr) or is_test(kr, te) for kr in open_kids)
             ):
-                if (bo := builder_owned_at_totals(tick_tot)) is not None:
-                    return bo
-                return self._actors_ours(self._builder_actors(self._assigned_emails(open_kids, r)), tick_tot)
+                if tick_tot.total_build_us > 0:
+                    return bool(builder_owned_at_totals(tick_tot))
+                return "ours" in self._builder_actors(self._assigned_emails(open_kids, r))
             return bool(builder_owned_at_totals(tick_tot))
         if is_building_state(r, w, ho, te):
             if open_kids:
@@ -1049,7 +1049,11 @@ class _Team:
             if is_planned:
                 f["planned"].append(i)
                 handed = (
-                    ev is not None and ev_us is not None and s0 <= ev_us < t1 and not self.owned_delivered(h)
+                    ev is not None
+                    and ev_us is not None
+                    and s0 <= ev_us < t1
+                    and self.is_counted_at_event(h, ev)
+                    and not self.owned_delivered(h)
                 ) or (
                     row1 is not None
                     and not is_closed(row1)
@@ -1753,9 +1757,10 @@ def _status(
         return {"colour": manual[0], "reason": manual[1], "manual": True}
     denom = len(f["planned"]) - len(f["removed"])
     removed = f", not counting {_plural(len(f['removed']), 'removed item')}" if f["removed"] else ""
+    handed = f", {len(f['handed_off'])} handed off" if f.get("handed_off") else ""
     if denom:
         share = len(f["delivered_planned"]) / denom
-        parts = [f"{math.floor(share * 100)}% of planned work items delivered{removed}"]
+        parts = [f"{math.floor(share * 100)}% of planned work items delivered{removed}{handed}"]
     else:
         share = 1.0
         parts = [
@@ -2119,7 +2124,7 @@ def _running(
         "sprint": dict(sprint),
         "day": day,
         "days": _workdays_after(start - timedelta(days=1), end),
-        **{k: f[k] for k in ("planned", "delivered_planned", "added", "removed", "delivered")},
+        **{k: f[k] for k in ("planned", "delivered_planned", "added", "removed", "handed_off", "delivered")},
         "held": [],
         "waiting": [],
     }

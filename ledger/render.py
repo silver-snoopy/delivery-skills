@@ -835,10 +835,11 @@ def _dm_team(t: dict) -> str:
     actions = t.get("actions", {"people": [], "rows": [], "current": None})
     current = actions["current"]
     if current:
+        handed_str = f" · −{len(current['handed_off'])} handed off" if current.get("handed_off") else ""
         line = (
             f"{current['sprint']['name']} · day {current['day']} of {current['days']} working days · "
             f"planned done {len(current['delivered_planned'])} of {len(current['planned'])} · "
-            f"+{len(current['added'])} added / −{len(current['removed'])} removed · "
+            f"+{len(current['added'])} added / −{len(current['removed'])} removed{handed_str} · "
             f"{len(current['held'])} On Hold · {len(current['waiting'])} waiting"
         )
         parts += [_tag("h3", "Current sprint"), _tag("p", escape(line), "meta")]

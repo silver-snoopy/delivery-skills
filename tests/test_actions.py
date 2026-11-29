@@ -225,6 +225,7 @@ class ActionTests(unittest.TestCase):
                 "delivered_planned": [1],
                 "added": [3],
                 "removed": [2, 5],
+                "handed_off": [],
                 "delivered": [1],
                 "held": [],
                 "waiting": [],

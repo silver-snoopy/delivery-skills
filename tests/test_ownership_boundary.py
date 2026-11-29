@@ -2512,6 +2512,111 @@ class OptionARefinementTests(unittest.TestCase):
                 else:
                     self.assertEqual(proj, baseline, f"trial {trial} swap {who}")
 
+    def test_n1_short_earlier_review_does_not_outweigh_external_blocked_backlog(self):
+        # Maya 1h In Review on Sep 1 -> New + Blocked assigned to EXT on S29 for 70+ days.
+        b = spec_board()
+        (
+            b.item(1)
+            .at(
+                "2026-09-01 09:00",
+                iteration=S29_PATH,
+                assigned=MAYA,
+                state="In Review",
+                category="InProgress",
+            )
+            .at(
+                "2026-09-01 10:00",
+                iteration=S29_PATH,
+                assigned=EXT,
+                state="New",
+                category="Proposed",
+                tags=["Blocked"],
+            )
+        )
+        res, t = run_s29(b)
+        _, _, t1 = t.instants(b.sprints[0])
+        self.assertFalse(t.ours_open(t.hist[1], t1))
+        self.assertEqual(res["planned"], [])
+        self.assertEqual(res["carry"], [])
+        self.assertNotEqual(res["status"]["colour"], "red")
+
+        # Contrasting check: with actual Active build time before New + Blocked, Branch 1 still protects it.
+        b2 = spec_board()
+        (
+            b2.item(1)
+            .at("2026-11-01 09:00", iteration=S29_PATH, assigned=MAYA, state="Active", category="InProgress")
+            .at(
+                "2026-11-02 09:00",
+                iteration=S29_PATH,
+                assigned=EXT,
+                state="New",
+                category="Proposed",
+                tags=["Blocked"],
+            )
+        )
+        res2, t2 = run_s29(b2)
+        _, _, t1_2 = t2.instants(b2.sprints[0])
+        self.assertTrue(t2.ours_open(t2.hist[1], t1_2))
+        self.assertEqual(res2["planned"], [1])
+
+    def test_n3_retyped_item_delivered_by_external_stays_removed_not_handed_off(self):
+        b = spec_board()
+        (
+            b.item(1, "User Story")
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-11-04 09:00", assigned=EXT)
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        data = b.cache()
+        for rev in data["revisions"]:
+            if rev["id"] == 1 and rev["rev"] >= 2:
+                rev["type"] = "Task"
+        cfg = spec_config()
+        res = team_sprint(data, cfg, PEOPLE, "ALFA", b.sprints[0], Notes(), {}, obs_end=OBS_END_S29)
+        self.assertEqual(res["planned"], [1])
+        self.assertEqual(res["handed_off"], [])
+        self.assertEqual(res["removed"], [1])
+
+    def test_n4_running_sprint_line_and_status_reason_surface_handed_off(self):
+        # Closed sprint status text includes handed_off count.
+        b_closed = spec_board()
+        (
+            b_closed.item(1)
+            .at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+            .at("2026-11-03 09:00", assigned=EXT)
+            .at("2026-11-06 09:00", state="Closed")
+        )
+        res_closed, _ = run_s29(b_closed)
+        self.assertEqual(res_closed["handed_off"], [1])
+        self.assertIn("1 handed off", res_closed["status"]["reason"])
+
+        # Running sprint summary line renders handed_off count.
+        b_run = spec_board().sprint("S30", "2026-11-16", "2026-11-27")
+        s30_path = "Proj\\S30"
+        (
+            b_run.item(1)
+            .at("2026-11-16 09:00", iteration=s30_path, assigned=MAYA, state="Active")
+            .at("2026-11-18 09:00", assigned=EXT)
+        )
+        data = b_run.cache(fetched="2026-11-20T09:00:00Z")
+        cfg = spec_config()
+        t_res, _ = run_s29(b_run)
+        act = team_actions(
+            data,
+            cfg,
+            PEOPLE,
+            "ALFA",
+            t_res,
+            b_run.sprints[1],
+            date(2026, 11, 20),
+            {},
+            obs_end=to_us(datetime(2026, 11, 20, 0, 0, tzinfo=UTC)),
+        )
+        self.assertEqual(act["current"]["handed_off"], [1])
+        t_res["actions"] = act
+        dm_html = render_dm("S29", [t_res], datetime(2026, 11, 20, 9, 0, tzinfo=UTC))
+        self.assertIn("−1 handed off", dm_html)
+
 
 if __name__ == "__main__":
     unittest.main()

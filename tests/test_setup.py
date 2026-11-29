@@ -102,6 +102,8 @@ class SuggestTest(unittest.TestCase):
             ("Testing", "InProgress"),
             ("Resolved", "Resolved"),
             ("New", "Proposed"),
+            ("Evaluation", "Proposed"),
+            ("Needs Evaluation", "Proposed"),
             ("Test done", "Completed"),
             ("Test removed", "Removed"),
         )

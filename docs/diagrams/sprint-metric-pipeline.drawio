@@ -12,41 +12,45 @@
         </mxCell>
 
         <!-- Swimlane 1: Sprint Timeline & Scope Conservation -->
-        <mxCell id="10" value="&lt;b&gt;1. Sprint Timeline (t_eff &amp;lt; obs_end; state_before boundary) &amp;amp; Strict Partition: |Planned| = |Delivered Planned| + |Removed| + |Carry-over|&lt;/b&gt;" style="swimlane;startSize=30;rounded=1;whiteSpace=wrap;html=1;fillColor=#f8f9fa;strokeColor=#b8c0ca;fontColor=#16202a;fontSize=13;pointerEvents=0;" vertex="1" parent="1">
-          <mxGeometry x="40" y="80" width="1360" height="270" as="geometry" />
+        <mxCell id="10" value="&lt;b&gt;1. Sprint Timeline (t_eff &amp;lt; obs_end; state_before) &amp;amp; 4-Way Partition: |Planned| = |Delivered Planned| + |Carry-over| + |Handed off| + |Removed|&lt;/b&gt;" style="swimlane;startSize=30;rounded=1;whiteSpace=wrap;html=1;fillColor=#f8f9fa;strokeColor=#b8c0ca;fontColor=#16202a;fontSize=13;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="80" width="1360" height="280" as="geometry" />
         </mxCell>
 
         <mxCell id="11" value="&lt;b&gt;s0 (Day 1, 00:00)&lt;/b&gt;&#xa;Sprint starts&#xa;(pre-s0 day-1 closes -&amp;gt; plan)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#333333;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="30" y="50" width="170" height="70" as="geometry" />
+          <mxGeometry x="30" y="45" width="170" height="70" as="geometry" />
         </mxCell>
 
         <mxCell id="12" value="&lt;b&gt;t0 (Day 2, 00:00 excl.)&lt;/b&gt;&#xa;Frozen Planned Snapshot&#xa;is_counted(t0) &amp;amp; ours_open(t0)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="260" y="50" width="230" height="70" as="geometry" />
+          <mxGeometry x="260" y="45" width="230" height="70" as="geometry" />
         </mxCell>
 
         <mxCell id="13" value="&lt;b&gt;Mid-Sprint [t0, t1)&lt;/b&gt;&#xa;+Added (False-&amp;gt;True witness)&#xa;Handoffs · Cuts · Closes" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="550" y="50" width="240" height="70" as="geometry" />
+          <mxGeometry x="550" y="45" width="240" height="70" as="geometry" />
         </mxCell>
 
-        <mxCell id="14" value="&lt;b&gt;t1 (End+1, 00:00 excl.)&lt;/b&gt;&#xa;Sprint End Boundary&#xa;state_before(t1) Carry vs Removed" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="850" y="50" width="230" height="70" as="geometry" />
+        <mxCell id="14" value="&lt;b&gt;t1 (End+1, 00:00 excl.)&lt;/b&gt;&#xa;Sprint End Boundary&#xa;state_before(t1): 4-way split" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
+          <mxGeometry x="850" y="45" width="230" height="70" as="geometry" />
         </mxCell>
 
         <mxCell id="15" value="&lt;b&gt;Late [t1, obs_end)&lt;/b&gt;&#xa;Closed still on S&#xa;Amber Late chip (all)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="1150" y="50" width="180" height="70" as="geometry" />
+          <mxGeometry x="1150" y="45" width="180" height="70" as="geometry" />
         </mxCell>
 
-        <!-- Three Disjoint Planned Outcomes -->
+        <!-- Four Disjoint Planned Outcomes -->
         <mxCell id="16" value="&lt;b&gt;Delivered Planned&lt;/b&gt;&#xa;closed_in(S, obs_end) &amp;amp; owned_delivered&#xa;(supersedes t1 carry iff id in delivered)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="260" y="170" width="290" height="80" as="geometry" />
+          <mxGeometry x="30" y="180" width="300" height="80" as="geometry" />
         </mxCell>
 
-        <mxCell id="17" value="&lt;b&gt;Removed (Not Carry-over)&lt;/b&gt;&#xa;Cut, moved off-sprint, type changed,&#xa;or handed off to external builder" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="620" y="170" width="310" height="80" as="geometry" />
+        <mxCell id="19" value="&lt;b&gt;Handed Off (Stays in Denom)&lt;/b&gt;&#xa;Non-ours open on any sprint at t1, or&#xa;delivered non-ours while counted" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
+          <mxGeometry x="363" y="180" width="300" height="80" as="geometry" />
+        </mxCell>
+
+        <mxCell id="17" value="&lt;b&gt;Removed (De-scoped / Cut)&lt;/b&gt;&#xa;Cut, moved off-sprint / backlog,&#xa;or retyped out of counting level" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
+          <mxGeometry x="696" y="180" width="300" height="80" as="geometry" />
         </mxCell>
 
         <mxCell id="18" value="&lt;b&gt;Planned Items Carried Over&lt;/b&gt;&#xa;Open &amp;amp; counted at t1 on S/later (same root)&#xa;AND ours_open(t1) = True" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="1000" y="170" width="330" height="80" as="geometry" />
+          <mxGeometry x="1030" y="180" width="300" height="80" as="geometry" />
         </mxCell>
 
         <!-- Timeline Edges -->
@@ -64,34 +68,42 @@
         </mxCell>
 
         <!-- Partition Edges from t1 -->
-        <mxCell id="24" value="closed &amp;amp; ours" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#82b366;fontColor=#2c7a4b;exitX=0.25;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="10" source="14" target="16">
-          <mxGeometry relative="1" as="geometry">
+        <mxCell id="24" value="closed &amp;amp; ours" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#82b366;fontColor=#2c7a4b;exitX=0.15;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="10" source="14" target="16">
+          <mxGeometry x="-0.55" relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="908" y="140" />
-              <mxPoint x="405" y="140" />
+              <mxPoint x="885" y="132" />
+              <mxPoint x="180" y="132" />
             </Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="25" value="cut / off-sprint / external" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#b85450;fontColor=#b85450;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="10" source="14" target="17">
-          <mxGeometry relative="1" as="geometry">
+        <mxCell id="27" value="handed off" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#d79b00;fontColor=#9a6514;exitX=0.38;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="10" source="14" target="19">
+          <mxGeometry x="-0.35" relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="965" y="145" />
-              <mxPoint x="775" y="145" />
+              <mxPoint x="937" y="146" />
+              <mxPoint x="513" y="146" />
             </Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="26" value="open &amp;amp; ours" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#d6b656;fontColor=#9a6514;exitX=0.75;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="10" source="14" target="18">
+        <mxCell id="25" value="cut / backlog" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#b85450;fontColor=#b85450;exitX=0.62;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="10" source="14" target="17">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="1023" y="145" />
-              <mxPoint x="1165" y="145" />
+              <mxPoint x="993" y="160" />
+              <mxPoint x="846" y="160" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="26" value="open &amp;amp; ours" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#d6b656;fontColor=#9a6514;exitX=0.85;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="10" source="14" target="18">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1046" y="146" />
+              <mxPoint x="1180" y="146" />
             </Array>
           </mxGeometry>
         </mxCell>
 
         <!-- Swimlane 2: Metric Pipeline -->
         <mxCell id="30" value="&lt;b&gt;2. Metric Windows &amp;amp; Aggregation Pipeline (Input + Rules = Outcome)&lt;/b&gt;" style="swimlane;startSize=30;rounded=1;whiteSpace=wrap;html=1;fillColor=#f8f9fa;strokeColor=#b8c0ca;fontColor=#16202a;fontSize=13;pointerEvents=0;" vertex="1" parent="1">
-          <mxGeometry x="40" y="380" width="1360" height="440" as="geometry" />
+          <mxGeometry x="40" y="385" width="1360" height="440" as="geometry" />
         </mxCell>
 
         <!-- Column Headers -->
@@ -106,13 +118,13 @@
         </mxCell>
 
         <!-- Row 1: Closed Sprint -->
-        <mxCell id="40" value="&lt;b&gt;Closed Sprint (S, obs_end)&lt;/b&gt;&#xa;planned (t0), delivered (ev),&#xa;added, removed, carry, capacity PD" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
+        <mxCell id="40" value="&lt;b&gt;Closed Sprint (S, obs_end)&lt;/b&gt;&#xa;planned (t0), delivered (ev),&#xa;added, handed_off, removed, carry, PD" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
           <mxGeometry x="30" y="70" width="300" height="100" as="geometry" />
         </mxCell>
-        <mxCell id="41" value="&lt;b&gt;Scope &amp;amp; Delivery Accounting&lt;/b&gt;&#xa;|planned| = |delivered_planned| + |removed| + |carry|&#xa;Origins: Planned / Pre / Day 1 / Added / Unplanned&#xa;Settled iff t1 &amp;lt;= settle_bound; Delivered = owned" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
+        <mxCell id="41" value="&lt;b&gt;Scope &amp;amp; Delivery Accounting&lt;/b&gt;&#xa;|planned| = |del_plan| + |carry| + |handed_off| + |removed|&#xa;Origins: Planned / Pre / Day 1 / Added / Unplanned&#xa;Settled iff t1 &amp;lt;= settle_bound; denom = plan - removed" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
           <mxGeometry x="440" y="70" width="440" height="100" as="geometry" />
         </mxCell>
-        <mxCell id="42" value="&lt;b&gt;Manager Card: Sprint Snapshot&lt;/b&gt;&#xa;X of Y planned · Total delivered&#xa;Scope line (+added / -removed / carried)&#xa;Delivered (5-way origin) &amp;amp; Carry" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
+        <mxCell id="42" value="&lt;b&gt;Manager Card: Sprint Snapshot&lt;/b&gt;&#xa;X of Y planned · Total delivered&#xa;Scope (+added / -removed · -handed off / carried)&#xa;Delivered (5-way origin) &amp;amp; Carry" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
           <mxGeometry x="990" y="70" width="340" height="100" as="geometry" />
         </mxCell>
 
@@ -120,10 +132,10 @@
         <mxCell id="43" value="&lt;b&gt;Last 3 Sprints (Now vs. Prior 3)&lt;/b&gt;&#xa;iteration_root keeps 0-del sprints;&#xa;deduped PD, build_us, test episodes" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
           <mxGeometry x="30" y="195" width="300" height="100" as="geometry" />
         </mxCell>
-        <mxCell id="44" value="&lt;b&gt;Speed &amp;amp; Quality (Unified Grid G)&lt;/b&gt;&#xa;Throughput: sum(del) / dedup_PD * 10&#xa;Build: median(positive build_us); &amp;lt;0.1 day; m of n&#xa;Pass: test-episode submitter + reopens &amp;lt; obs_end" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
+        <mxCell id="44" value="&lt;b&gt;Speed &amp;amp; Quality (Unified Grid G)&lt;/b&gt;&#xa;Throughput: sum(del) / dedup_PD * 10&#xa;Build: median(positive build_us); &amp;lt;0.1 day; m of n&#xa;Pass: test-episode submitter (Hold/Wait != fail)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
           <mxGeometry x="440" y="195" width="440" height="100" as="geometry" />
         </mxCell>
-        <mxCell id="45" value="&lt;b&gt;Manager Card: Rolling Flow &amp;amp; Quality&lt;/b&gt;&#xa;Work items per 10 PD (arrow)&#xa;Build time median (m of n; no -0.0!)&#xa;First-time pass (arrow; 99% cap on return)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
+        <mxCell id="45" value="&lt;b&gt;Manager Card: Rolling Flow &amp;amp; Quality&lt;/b&gt;&#xa;Work items per 10 PD (arrow)&#xa;Build time median (m of n; no -0.0)&#xa;First-time pass (arrow; 99% cap on return)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#16202a;fontSize=12;" vertex="1" parent="30">
           <mxGeometry x="990" y="195" width="340" height="100" as="geometry" />
         </mxCell>
 

@@ -26,7 +26,7 @@
         <mxCell id="8" value="Did the team hold it&lt;br&gt;for at least half&lt;br&gt;of that time?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
           <mxGeometry x="675" y="545" width="280" height="140" as="geometry" />
         </mxCell>
-        <mxCell id="9" value="Was it assigned to&lt;br&gt;a team engineer&lt;br&gt;when it closed?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=13;" vertex="1" parent="1">
+        <mxCell id="9" value="Was it assigned to a&lt;br&gt;team engineer at close?&lt;br&gt;(its tasks decide first)" style="rhombus;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=13;" vertex="1" parent="1">
           <mxGeometry x="1095" y="545" width="280" height="140" as="geometry" />
         </mxCell>
         <mxCell id="10" value="&lt;b&gt;COUNTS FOR THE TEAM&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;" vertex="1" parent="1">
@@ -38,7 +38,7 @@
         <mxCell id="12" value="&lt;b&gt;COUNTS FOR THE TEAM&lt;/b&gt;&lt;br&gt;Build time is not measured." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
           <mxGeometry x="615" y="780" width="190" height="80" as="geometry" />
         </mxCell>
-        <mxCell id="13" value="&lt;b&gt;NOT COUNTED&lt;/b&gt;&lt;br&gt;dm_ shows a notice if the&lt;br&gt;team held it 24 hours+." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;" vertex="1" parent="1">
+        <mxCell id="13" value="&lt;b&gt;NOT COUNTED&lt;/b&gt;&lt;br&gt;dm_ shows a notice if the team&lt;br&gt;held it 24 hours+ without a break." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;" vertex="1" parent="1">
           <mxGeometry x="825" y="780" width="190" height="80" as="geometry" />
         </mxCell>
         <mxCell id="14" value="&lt;b&gt;COUNTS FOR THE TEAM&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;" vertex="1" parent="1">

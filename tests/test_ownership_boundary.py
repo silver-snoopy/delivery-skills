@@ -985,6 +985,25 @@ class MetamorphicRegressionTests(unittest.TestCase):
         self.assertNotIn(3, [r["id"] for r in act_tue["rows"]])
 
 
+    def test_proposed_story_with_active_child_notice_names_team_in_closed_and_running_sprint(self):
+        b = spec_board().sprint("S30", "2026-11-16", "2026-11-27", path=S30_PATH)
+        b.item(1).at("2026-11-02 09:00", iteration=S29_PATH, assigned=EXT, state="New")
+        b.item(2, "Task", parent=1).at("2026-11-02 09:00", iteration=S29_PATH, assigned=MAYA, state="Active")
+        b.item(3).at("2026-11-16 09:00", iteration=S30_PATH, assigned=EXT, state="New")
+        b.item(4, "Task", parent=3).at("2026-11-16 09:00", iteration=S30_PATH, assigned=MAYA, state="Active")
+        cfg = spec_config()
+        data = b.cache(fetched="2026-11-20T00:00:00Z")
+        obs = to_us(day_start(date(2026, 11, 18), local_tz("UTC")))
+        closed = team_sprint(data, cfg, PEOPLE, "ALFA", b.sprints[0], Notes(), {}, obs_end=obs)
+        texts = {n["id"]: n["text"] for n in closed["notices"] if n["kind"] == "proposed_with_active_kids"}
+        self.assertIn("while ALFA has active child tasks under it", texts[1])
+        act = team_actions(data, cfg, PEOPLE, "ALFA", closed, b.sprints[1], date(2026, 11, 18), {}, obs_end=obs)
+        run = {n["id"]: n["text"] for n in act["notices"] if n["kind"] == "proposed_with_active_kids"}
+        self.assertIn("while ALFA has active child tasks under it", run[3])
+        for text in [*texts.values(), *run.values()]:
+            self.assertNotRegex(text, r"(?i)\bours?\b")
+
+
 class MathematicalInvariantsTests(unittest.TestCase):
     """Explicit verification of all 7 mathematical invariants from Spec §6 across randomized fixtures."""
 
@@ -2349,6 +2368,7 @@ class OptionARefinementTests(unittest.TestCase):
         self.assertEqual(r29["delivered"], [1])
         self.assertEqual([(n["id"], n["kind"]) for n in r29["notices"]], [(1, "external_handoff_ours")])
         self.assertIn("build-time majority", r29["notices"][0]["text"])
+        self.assertIn("closed outside ALFA, but delivery credit returned to ALFA", r29["notices"][0]["text"])
         self.assertNotIn("person", r29["notices"][0])
 
     def test_pr3_pre_sprint_handoff_does_not_spam_later_sprint_notice(self):

@@ -263,7 +263,7 @@ class ManagerWindowTest(unittest.TestCase):
             page,
         )
         self.assertIn("Planned = in the sprint, open and owned by the team at the end of its first day", page)
-        self.assertNotIn("our team", page.lower())
+        self.assertNotRegex(page, r"(?i)\bours?\b")
 
     def test_custom_metrics_subset_and_order(self):
         t = self.team()
@@ -621,6 +621,14 @@ class RenderTest(unittest.TestCase):
         dm = text(render_dm("Sprint 29", teams(), GEN))
         self.assertNotIn("Counts:", dm)
         self.assertIn("a local convention, not an industry standard", dm)
+        self.assertIn(
+            "A work item counts for a team when the team's engineers built it, or when nobody built it "
+            "and the team held it through review or QA. Reviewing someone else's work does not count.",
+            dm,
+        )
+        self.assertIn("Planned = in the sprint, open and owned by the team at the end of its first day", dm)
+        self.assertIn("Team vs rest of squad uses lifetime cycle time", dm)
+        self.assertNotRegex(dm, r"(?i)\bours?\b")
         self.assertIn("waiting (in a waiting state or blocked)", dm)
         for doc in (page, dm):
             self.assertNotIn("on the customer", doc)
@@ -857,6 +865,8 @@ class RenderTest(unittest.TestCase):
         self.assertIn("Private: delivery manager only", page)
         self.assertIn("Sprint 29 9.5 / 10 2 1 4 d #101 #102", page)
         self.assertIn("not on the team", page)
+        self.assertIn("calendar days from the team's first owned work to done", page)
+        self.assertNotRegex(page, r"(?i)\bours?\b")
 
     def test_action_table_rowspans_order_badges_answers_and_escaping(self):
         t = teams(NOTES)[0]

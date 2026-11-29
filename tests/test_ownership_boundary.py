@@ -997,7 +997,9 @@ class MetamorphicRegressionTests(unittest.TestCase):
         closed = team_sprint(data, cfg, PEOPLE, "ALFA", b.sprints[0], Notes(), {}, obs_end=obs)
         texts = {n["id"]: n["text"] for n in closed["notices"] if n["kind"] == "proposed_with_active_kids"}
         self.assertIn("while ALFA has active child tasks under it", texts[1])
-        act = team_actions(data, cfg, PEOPLE, "ALFA", closed, b.sprints[1], date(2026, 11, 18), {}, obs_end=obs)
+        act = team_actions(
+            data, cfg, PEOPLE, "ALFA", closed, b.sprints[1], date(2026, 11, 18), {}, obs_end=obs
+        )
         run = {n["id"]: n["text"] for n in act["notices"] if n["kind"] == "proposed_with_active_kids"}
         self.assertIn("while ALFA has active child tasks under it", run[3])
         for text in [*texts.values(), *run.values()]:

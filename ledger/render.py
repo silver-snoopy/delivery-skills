@@ -812,6 +812,8 @@ _NOTICE_BADGES = {
     "shared_roster": "Shared item",
     "proposed_with_active_kids": "Proposed parent",
     "reopened": "Reopened",
+    "closed_without_credit": "Closed without credit",
+    "protected_without_build": "No team build time",
 }
 
 
@@ -1394,6 +1396,22 @@ def run_report(args, client: Client | None, out, explicit_today: bool = False) -
         ]
         for line in lines:
             print(f"{t['team']} {' '.join(line.split())}", file=out)
+    for t in sorted(teams, key=lambda t: t["team"]):
+        for n in t["actions"]["notices"]:
+            if n["kind"] == "closed_without_credit":
+                print(
+                    f"{t['team']} notice: #{n['id']} - closed with no building-state time attributed to "
+                    f"{t['team']} after continuous protected participation; "
+                    f"delivery was not counted for {t['team']}.",
+                    file=out,
+                )
+            elif n["kind"] == "protected_without_build":
+                print(
+                    f"{t['team']} notice: #{n['id']} - continuous protected participation with no "
+                    f"building-state time attributed to {t['team']}; "
+                    "check whether the board state reflects actual work.",
+                    file=out,
+                )
     for t in teams:
         for row in t["actions"]["rows"]:
             if row["level"] in ("red", "amber") and not row.get("handled"):

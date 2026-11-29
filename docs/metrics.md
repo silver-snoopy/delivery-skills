@@ -331,6 +331,10 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 | `shared_roster` | Item credited (delivered or open) to 2+ roster teams. *(Separately, the cross-team deduplication footnote on `manager_` is driven by `shared_roster_ids()` across reported teams' closed-sprint `delivered`, `added`, and `carry` sets, independent of `dm_` notices.)* |
 | `proposed_with_active_kids` | Story-counting team has an open `Proposed` Story on `S.path` with at least one open active child task assigned to `ours`. |
 | `reopened` | Any closed → non-closed transition (including `Proposed`) within `[s0, t1)`. |
+| `closed_without_credit` (`Closed without credit`) | Uncredited delivered item closed on or after `s0` on `S.path` (counted at close, `our_build_us == 0`, not owned by another roster team, and no closing-revision reassignment to an outsider) after `>= 24h` of continuous team-level protected participation ending at close. |
+| `protected_without_build` (`No team build time`) | Running-sprint early warning (`now_us > s0`) for an open, not-yet-delivered item on the running sprint (counted at `now_us`, `our_build_us == 0`, owned by neither our team nor another roster team) with `>= 24h` of continuous team-level protected participation ending at `now_us`. |
+
+*(Known accepted noise for `closed_without_credit` / `protected_without_build`: a Friday-afternoon review closed Monday morning spans ~3 wall-clock days and passes the 24-hour threshold; supplied QA engineers holding externally built tickets in `In QA` for `>= 24h` before closing also appear in this folded non-actionable panel.)*
 
 - **Outcome:** Dedicated `Board hygiene & handoff notices` panel on `dm_`.
 
@@ -340,7 +344,7 @@ All metrics below are evaluated under the single exclusive observation bound `ob
   1. **`contributed_delivery(person, h)`** (for `h in team.delivered`): matches the winning branch of `owned_delivered` — Branch 1 (`person_build_us > 0`), Branch 2 (`our_build_us == 0` and `person_prot_us > 0`), or Branch 3 (closing fallback assignee set). Drives `Nothing delivered` and `bin/ledger person`. *(Per-person participation counts are not summed to equal team deliveries.)*
   2. **`responsible_now(person, h, boundary_ts)`** (for `ours_open` items): current team assignee on open building/open children or parent in unprotected states, or last internal builder (falling back to current/last internal protected assignee) in protected states; falls back to `"Unassigned"` if none. Drives `owner()`, `oldest`, and running `No work`.
   3. **`participated_in_sprint(person, h, S, upper)`**: positive `person_build_us` or `person_prot_us` in `[s0, upper)`, OR `contributed_delivery` (**including closed-sprint late deliveries with `ev.t_eff >= t1`** on closed sprints so late closes never fire contradictory `RED: No work`), OR `responsible_now`. Closed `No work` requires zero participation; running `No work` (only when `now > s0`) requires zero open `responsible_now` **and** zero participation so far — so finishing all sprint work on Thursday never fires a false `RED: No work` on Friday.
-- **CLI `worked on:` explicit dispositions:** Each `TEAM worked on: #ID TITLE (<disposition>)` line uses one of eight exact dispositions:
+- **CLI `worked on:` explicit dispositions:** Each `TEAM worked on: #ID TITLE (<disposition>)` line uses one of nine exact dispositions:
   - `delivered` — delivered in this sprint while owned by our team (and not reopened-open at `t1`).
   - `reopened (in progress)` — delivered in this or an earlier sprint, reopened before sprint end, and still open and ours at `t1`.
   - `in progress` — owned by our team and open at sprint end (not delivered).
@@ -348,8 +352,10 @@ All metrics below are evaluated under the single exclusive observation bound `ob
   - `cut` — removed / cancelled / closed as not delivered.
   - `reopened (closed)` — owned by our team and closed at sprint end, after being reopened before sprint end or initially delivered before this sprint.
   - `delivered (other sprint)` — owned by our team and delivered on a different sprint's iteration.
-  - `reviewed` — our engineer touched the item only in a protected/review state during the sprint without our team owning it.
-  *(Agents must exclude `handed off`, `cut`, `reopened (closed)`, `delivered (other sprint)`, and `reviewed` items from current-sprint `## Summary` highlights.)*
+  - `closed (not counted)` — non-owned fallback for an item matching `closed_without_credit` (closed on `S.path` after `>= 24h` of continuous team-level protected participation with zero team build time, when not already classified under an earlier sprint-end disposition).
+  - `reviewed` — our engineer touched the item only in a protected/review state during the sprint without our team owning it (and without triggering `closed_without_credit`).
+  *(Agents must exclude `handed off`, `cut`, `reopened (closed)`, `delivered (other sprint)`, `closed (not counted)`, and `reviewed` items from current-sprint `## Summary` highlights.)*
+- **CLI informational `TEAM notice:` lines:** For every team (including teams without a closed sprint), `report` also prints a duration-free, title-free, state-name-free informational `TEAM notice: #ID - <message>` line for each `closed_without_credit` and `protected_without_build` notice. These lines are strictly informational: agents surface them to the DM without quoting figures, opening HTML, writing them into `notes.md`, or treating them as `TEAM action:` prompts.
 - **Outcome:** Private `people/person_NAME_DATE.html` (DM only) and unambiguous CLI prompts for `notes.md`.
 
 ---
@@ -378,7 +384,7 @@ Assume `ALFA = {Maya}`, external engineer `ext@c`, customer QA `qa@c`, `waiting_
 | **2. Customer QA / PO handoff** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `Ready for QA` (`qa@c`, even if ADO `Proposed`) Nov 6 (4d) -> `Closed` Nov 10 | **Ours** (protected QA safety); `Planned` -> `Delivered (Planned)` | `3.0 days` (stops at QA handoff) | `8d` cal, `43% build · 0% wait · 57% other` | Pass | None |
 | **3. Credit-theft guard** | Maya `New` Nov 2 -> `Active` Nov 3 (3d) -> `ext@c` `Active` Nov 6 (2h) -> `Closed` Nov 6 | **Ours** (`3d >= 2h` majority build); `Planned` -> `Delivered (Planned)` | `3.0 days` (external 2h excluded) | `4d` cal, `97% build · 3% other` | Pass | `external_handoff_ours` |
 | **4. Rescue (`100d -> 8d`)** | `ext@c` `Active` Jul 20 (100d) + 2 QA fails -> enters `S29` under Maya `Active` Nov 3 (8d) -> `In Review` Nov 11 (2d) -> `Closed` Nov 13 | **Ours** (last builder); `Added` -> `Delivered (Added)` | `8.0 days` (only Maya's build) | `11d` cal (Nov 3–13), `80% build · 20% wait (In Review)` | **Pass** (pre-takeover QA fails ignored) | `external_handoff_ours` |
-| **5. `In Review` blame-dump exclusion** | (a) `ext@c` `Active` 5d -> `In Review` 56d -> Maya `In Review` 1d -> `Closed`; or (b) unassigned/ext `In Review` 60d (0 build) -> Maya `In Review` 1d -> `Closed` | **Not ours** (`our_build = 0`, or `1d < 60d` protected) | Excluded | Excluded | Excluded | None |
+| **5. `In Review` blame-dump exclusion** | (a) `ext@c` `Active` 5d -> `In Review` 56d -> Maya `In Review` 1d -> `Closed`; or (b) unassigned/ext `In Review` 60d (0 build) -> Maya `In Review` 1d -> `Closed` | **Not ours** (`our_build = 0`, or `1d < 60d` protected) | Excluded | Excluded | Excluded | `closed_without_credit` (`>= 24h`; `None` if `< 24h`) |
 | **6. Sloppy hygiene (`New -> In Review -> Closed`)** | Maya `New` Nov 2 -> `In Review` Nov 3 (5d) -> `Closed` Nov 8 | **Ours** (`5d >= 0` protected); `Planned` -> `Delivered (Planned)` | **`None`** (unmeasured; excluded from median, `(m of n measured)` shown) | `6d` cal, `0% build · 100% wait (In Review)` | Pass (if tracked) | `no_build_state` |
 
 > **Known limitations & design disclosures:**

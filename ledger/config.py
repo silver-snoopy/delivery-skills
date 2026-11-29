@@ -161,7 +161,7 @@ class Config:
     late_grace_days: int = 0
 
 
-def _valid_grace(value: Any) -> bool:
+def valid_late_grace_days(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_LATE_GRACE_DAYS
 
 
@@ -194,7 +194,7 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
     _check_list(cfg.theme_reports, KNOWN_THEME_REPORTS, "theme_reports", "report")
     if not isinstance(cfg.show_flow, bool):
         raise ValueError("config.json: show_flow must be a boolean")
-    if not _valid_grace(cfg.late_grace_days):
+    if not valid_late_grace_days(cfg.late_grace_days):
         warn(
             f"config.json: late_grace_days must be a whole number from 0 to {MAX_LATE_GRACE_DAYS} "
             f"(got {cfg.late_grace_days!r}); using 0"
@@ -229,7 +229,7 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
             if not isinstance(ir, str) or not (norm := ir.strip().strip("\\")):
                 raise ValueError(f"config.json: team {team} iteration_root must be a non-empty string")
             entry["iteration_root"] = norm
-        if "late_grace_days" in entry and not _valid_grace(entry["late_grace_days"]):
+        if "late_grace_days" in entry and not valid_late_grace_days(entry["late_grace_days"]):
             warn(
                 f"config.json: team {team} late_grace_days must be a whole number from 0 to {MAX_LATE_GRACE_DAYS} "
                 f"(got {entry['late_grace_days']!r}); ignoring override"
@@ -270,9 +270,9 @@ def show_flow_of(cfg: Config, team: str) -> bool:
 
 def late_grace_days_of(cfg: Config, team: str) -> int:
     entry = team_value(cfg.teams, team, {})
-    if "late_grace_days" in entry and _valid_grace(entry["late_grace_days"]):
+    if "late_grace_days" in entry and valid_late_grace_days(entry["late_grace_days"]):
         return entry["late_grace_days"]
-    return cfg.late_grace_days if _valid_grace(cfg.late_grace_days) else 0
+    return cfg.late_grace_days if valid_late_grace_days(cfg.late_grace_days) else 0
 
 
 def iteration_root_of(cfg: Config, team: str) -> str | None:

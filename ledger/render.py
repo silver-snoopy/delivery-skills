@@ -25,6 +25,7 @@ from ledger.config import (
     reconcile_notes,
     root_of_iteration,
     show_flow_of,
+    valid_late_grace_days,
     write_report_notes,
 )
 from ledger.metrics import (
@@ -556,22 +557,22 @@ def _exec_team(t: dict) -> str:
 
 
 def _late_footnote(teams: list[dict] | None) -> str:
+    if not teams:
+        return "Late = any delivered work item closed after its sprint end date."
     graces: list[tuple[str, int]] = []
-    for t in teams or ():
+    for t in teams:
         name = t.get("team", "")
         raw = t.get("late_grace_days", 0)
-        grace = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
-        graces.append((name if isinstance(name, str) else "", grace))
-    if not graces:
-        graces = [("", 0)]
+        graces.append((name if isinstance(name, str) else "", raw if valid_late_grace_days(raw) else 0))
     distinct = {g for _, g in graces}
     if distinct == {0}:
         return "Late = any delivered work item closed after its sprint end date."
     if len(distinct) == 1:
         n = next(iter(distinct))
+        unit = "day" if n == 1 else "days"
         return (
-            f"Late = closed after the last day of the grace window ({n} working "
-            f"{'day' if n == 1 else 'days'} after its sprint end date)."
+            f"Late = closed after the last day of the grace window ({n} working {unit} "
+            "after its sprint end date)."
         )
     if all(name.strip() for name, _ in graces):
         parts = [

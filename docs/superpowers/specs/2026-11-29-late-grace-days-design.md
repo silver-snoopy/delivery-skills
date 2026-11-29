@@ -50,7 +50,7 @@ Adding an opt-in `late_grace_days` setting (global and overridable per team) ext
 - Append `late_grace_days: int = 0` at the **end** of the `Config` dataclass (so existing positional `Config(...)` call sites never shift).
 - Add `late_grace_days: int` (optional) to `TeamConfig`.
 - Add `"late_grace_days"` to `_TEAM_KEYS`.
-- Define `MAX_LATE_GRACE_DAYS = 365` to bound config input to at most 1 year of working days (supported sprint dates are normal calendar dates leaving room before `datetime.date.max`).
+- Define `MAX_LATE_GRACE_DAYS = 365` to bound config input to at most 365 working days (supported sprint dates are normal calendar dates leaving room before `datetime.date.max`).
 
 ### Validation in `load_config()`
 Per the live-data feedback, `ledger/config.py` validates `late_grace_days` as a whole number of `0` or more and **warns on bad values** rather than raising `ValueError`:
@@ -120,7 +120,7 @@ Examples:
       if ev_us is not None and ev_us >= cutoff:
           f["late"].append(i)
   ```
-- When `until_us is not None` (used only by `_running()` at `ledger/metrics.py:2108`, where `obs_end == now_us == until_us`), `cutoff` stays clamped to `until_us`.
+- When `until_us is not None` (used only by `_running()` in `ledger/metrics.py`, where `obs_end == now_us == until_us`), `cutoff` stays clamped to `until_us`.
 
 ### Explicit non-interference invariants
 - **Delivery credit (`delivered`, `delivered_planned`):** continues to follow the first visible (`ev_us < obs_end`), counted, owned delivery on the sprint path (`closed_in` + `owned_delivered`), even when `ev_us >= late_cutoff(sprint)`. `late_cutoff(sprint)` only classifies whether a credited delivery gets the `Late` flag — it never grants or revokes delivery credit. In particular, a planned, owned item closed during the grace window (`t1 <= ev_us < late_cutoff`) is `delivered_planned` (not `carry`) and has `late = False`.
@@ -130,8 +130,8 @@ Examples:
 - **Sprint settlement (`_is_settled`, `min_obs_end`):** unchanged (remains anchored to `t1`; a Friday-ended sprint settles once cached board data reaches `t1`, without waiting for the grace window to expire).
 
 ### Team payload wiring
-- `team_sprint()` (`ledger/metrics.py:2041`): include `"late_grace_days": t.late_grace_days` beside `"show_flow"`.
-- `run_report()` (`ledger/render.py:1333`): include `"late_grace_days": late_grace_days_of(cfg, team)` in the missing-sprint team dictionary beside `"show_flow"`.
+- `team_sprint()` (`ledger/metrics.py`): include `"late_grace_days": t.late_grace_days` beside `"show_flow"`.
+- `run_report()` (`ledger/render.py`): include `"late_grace_days": late_grace_days_of(cfg, team)` in the missing-sprint team dictionary beside `"show_flow"`.
 
 ## 5. Rendering & Footnote (`ledger/render.py`)
 
@@ -163,7 +163,7 @@ Unchanged.
 ## 6. Documentation & Diagram Updates
 
 - **`docs/metrics.md`:**
-  - §3.2: define `late_cutoff(S)` in terms of `late_grace_days` / `teams.<TEAM>.late_grace_days` (default `0`, Mon–Fri working days in `timezone`), update `late = { h.id in delivered | ev.t_eff >= late_cutoff(S) }`, Origin #5 parenthetical (`whenever ev.t_eff >= late_cutoff(S)`), and Outcome description. Note that delivery credit, scope, `Origin`, and sprint settlement keep using `t1`.
+  - §3.2: define `late_cutoff(S)` in terms of `late_grace_days` / `teams.<TEAM>.late_grace_days` (default `0`, Mon–Fri working days in `timezone`), update `late = { h.id in delivered | ev.t_eff >= late_cutoff(S) }`, Origin #5 parenthetical (`whenever ev.t_eff >= late_cutoff(S)`), and Outcome description. Note that `late_grace_days` changes only the `Late` flag while delivery credit (`obs_end`), `Origin`, scope partition (`t1`), and sprint settlement (`t1 <= settle_bound`) retain their existing boundaries.
   - §3.3 (line 181) and §3.11 (line 342): distinguish *post-sprint* closes (`ev.t_eff >= t1`) from *Late* closes (`ev.t_eff >= late_cutoff(S)`), keeping the underlying `t1` rules intact.
 - **`docs/diagrams/sprint-metric-pipeline.drawio` & `.png`:**
   - Update cell `id="15"` from `Late [t1, obs_end)` / `Amber Late chip (all)` to `Post-Sprint [t1, obs_end)` / `Closed still on S` / `Amber Late chip if >= late_cutoff(S)` and re-export PNG via `drawio`.

@@ -647,6 +647,19 @@ class LateGraceDaysTests(unittest.TestCase):
         tth = run(bth, "ALFA", "STh", cfg=self._cfg(grace=2))
         self.assertEqual(tth["late"], [2])
 
+        # Full-week span: Friday end (2026-11-06) + grace 6 -> Mon 2026-11-16 23:59 NOT Late,
+        # Tue 2026-11-17 00:00 IS Late (exercises weeks * 7 arithmetic in _add_workdays).
+        bw = Board().sprint("SW", "2026-10-26", "2026-11-06")
+        bw.item(1).at("2026-10-26 09:00", iteration="Proj\\SW", assigned=MAYA, state="Active").at(
+            "2026-11-16 23:59", state="Closed"
+        )
+        bw.item(2).at("2026-10-26 09:00", iteration="Proj\\SW", assigned=MAYA, state="Active").at(
+            "2026-11-17 00:00", state="Closed"
+        )
+        tw = run(bw, "ALFA", "SW", cfg=self._cfg(grace=6))
+        self.assertEqual(tw["delivered"], [1, 2])
+        self.assertEqual(tw["late"], [2])
+
     def test_obs_end_boundary_at_exact_cutoff(self):
         b = Board("Europe/Zurich").sprint("SF", "2026-10-26", "2026-11-06")
         b.item(1).at("2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active").at(
@@ -665,8 +678,8 @@ class LateGraceDaysTests(unittest.TestCase):
 
     def test_timezone_and_zurich_dst_transitions(self):
         # Spring forward: Sun 2026-03-29 (CET +01 -> CEST +02).
-        # Fri 2026-03-27 + grace 1 -> Mon 2026-03-30 23:59:59 CEST (21:59:59Z) NOT Late,
-        # Tue 2026-03-31 00:00:00 CEST (22:00:00Z) IS Late.
+        # Fri 2026-03-27 + grace 1 -> Mon 2026-03-30 23:59 CEST (21:59Z) NOT Late,
+        # Tue 2026-03-31 00:00 CEST (22:00Z) IS Late.
         bs = Board("Europe/Zurich").sprint("Spring", "2026-03-16", "2026-03-27")
         bs.item(1).at("2026-03-16 09:00", iteration="Proj\\Spring", assigned=MAYA, state="Active").at(
             "2026-03-30 23:59", state="Closed"
@@ -679,8 +692,8 @@ class LateGraceDaysTests(unittest.TestCase):
         self.assertEqual(ts["late"], [2])
 
         # Fall back: Sun 2026-10-25 (CEST +02 -> CET +01).
-        # Fri 2026-10-23 + grace 1 -> Mon 2026-10-26 23:59:59 CET (22:59:59Z) NOT Late,
-        # Tue 2026-10-27 00:00:00 CET (23:00:00Z) IS Late.
+        # Fri 2026-10-23 + grace 1 -> Mon 2026-10-26 23:59 CET (22:59Z) NOT Late,
+        # Tue 2026-10-27 00:00 CET (23:00Z) IS Late.
         bf = Board("Europe/Zurich").sprint("Fall", "2026-10-12", "2026-10-23")
         bf.item(1).at("2026-10-12 09:00", iteration="Proj\\Fall", assigned=MAYA, state="Active").at(
             "2026-10-26 23:59", state="Closed"
@@ -781,11 +794,9 @@ class LateGraceDaysTests(unittest.TestCase):
         b.item(102, title="Late tax rule").at(
             "2026-10-26 09:00", iteration="Proj\\S29", assigned=IVAN, state="Active"
         ).at("2026-11-10 10:00", state="Closed")
-        # Carry-over item 103
         b.item(103, title="Open retry").at(
             "2026-10-26 09:00", iteration="Proj\\S29", assigned=IVAN, state="Active"
         )
-        # Running-sprint item 104
         b.item(104, title="Running work").at(
             "2026-11-09 09:00", iteration="Proj\\S30", assigned=MAYA, state="Active"
         )
@@ -859,6 +870,34 @@ class LateGraceDaysTests(unittest.TestCase):
         self.assertEqual(shared_roster_ids(res_b), {101: ["ALFA", "BETA"]})
         self.assertEqual(dm_a, dm_b)
         self.assertEqual(ph_a, ph_b)
+
+    def test_scope_and_added_witness_stay_frozen_at_t1_during_grace(self):
+        b = Board().sprint("SF", "2026-10-26", "2026-11-06")
+        # Planned item moved to Backlog during grace stays carry-over (row1 uses t1, not late_cutoff).
+        b.item(1, title="Backlogged in grace").at(
+            "2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active"
+        ).at("2026-11-09 09:00", iteration="Proj\\Backlog")
+        # Unplanned item first opened and closed on SF during grace stays Direct/post-sprint (witness uses t1).
+        b.item(2, title="Opened and closed in grace").at(
+            "2026-11-09 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active"
+        ).at("2026-11-09 10:00", state="Closed")
+        t = run(b, "ALFA", "SF", cfg=self._cfg(grace=1))
+        self.assertEqual([c["id"] for c in t["carry"]], [1])
+        self.assertEqual(t["removed"], [])
+        self.assertEqual(t["delivered"], [2])
+        self.assertEqual(t["added"], [])
+        self.assertEqual(t["late"], [])
+        self.assertEqual(t["delivered_items"][0]["origin"], "Direct / post-sprint close")
+
+    def test_shared_roster_ids_skips_empty_metadata_and_rejects_unnamed_items(self):
+        # Metadata-only unnamed entries (no work items) are skipped safely without false collision.
+        self.assertEqual(
+            shared_roster_ids([{"team": "ALFA", "delivered": [101]}, {"late_grace_days": 1}]),
+            {},
+        )
+        # Unnamed payload carrying work items fails fast instead of counting "" as a team.
+        with self.assertRaises(ValueError):
+            shared_roster_ids([{"team": "ALFA", "delivered": [101]}, {"delivered": [101]}])
 
 
 if __name__ == "__main__":

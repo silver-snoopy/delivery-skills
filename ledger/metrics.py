@@ -794,6 +794,7 @@ class _Team:
         return to_us(day_start(start, self.tz)), to_us(day_end(start, self.tz)), to_us(day_end(end, self.tz))
 
     def late_cutoff(self, sprint: dict) -> int:
+        """Exclusive local-day boundary (UTC microseconds) after which a delivery is Late."""
         end = date.fromisoformat(sprint["end"])
         return to_us(day_end(_add_workdays(end, self.late_grace_days), self.tz))
 
@@ -1003,7 +1004,7 @@ class _Team:
         s0, t0, t1 = self.instants(sprint)
         if until_us is not None:
             t0, t1 = min(t0, until_us), until_us
-        cutoff = until_us if until_us is not None else self.late_cutoff(sprint)
+        late_cutoff = t1 if until_us is not None or self.late_grace_days == 0 else self.late_cutoff(sprint)
         f: dict[str, list[int]] = {
             k: []
             for k in (
@@ -1062,7 +1063,7 @@ class _Team:
 
             if is_deliv:
                 f["delivered"].append(i)
-                if ev_us is not None and ev_us >= cutoff:
+                if ev_us is not None and ev_us >= late_cutoff:
                     f["late"].append(i)
             if is_planned:
                 f["planned"].append(i)
@@ -2498,11 +2499,17 @@ def shared_roster_ids(team_results: list[dict]) -> dict[int, list[str]]:
     for res in team_results:
         if res.get("missing"):
             continue
-        tname = (res.get("team") or "").upper()
-        for i in (
+        ids = (
             set(res.get("delivered", ()))
             | set(res.get("added", ()))
             | {c["id"] for c in res.get("carry", ())}
-        ):
+        )
+        if not ids:
+            continue
+        name = res.get("team")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("shared_roster_ids: team result with work items requires a team name")
+        tname = name.upper()
+        for i in ids:
             by_id.setdefault(i, set()).add(tname)
     return {i: sorted(ts) for i, ts in sorted(by_id.items()) if len(ts) >= 2}

@@ -163,7 +163,7 @@ All metrics below are evaluated under the single exclusive observation bound `ob
   - `delivered = { h.id | closed_in(h, S.path, obs_end) and owned_delivered(h, obs_end) }`.
   - `delivered_planned = delivered ∩ planned`.
   - Let `grace = late_grace_days_of(cfg, team)` from top-level `late_grace_days` (default `0`, whole number `0..365`) or per-team override `teams.<TEAM>.late_grace_days`. Define `late_cutoff(S) = day_end(add_workdays(S.end, grace), timezone)` (exclusive local midnight after advancing `grace` Mon–Fri working days from `S.end`; equals `t1` when `grace == 0`).
-  - `late = { h.id in delivered | ev.t_eff >= late_cutoff(S) }` — orthogonal to origin; applies to **any** delivered work item closed at or after `late_cutoff(S)`. Delivery credit, scope (`planned`, `carry`, `handed_off`, `removed`, `added`), `Origin`, and sprint settlement (`t1 <= settle_bound`) continue to use `t1` unchanged.
+  - `late = { h.id in delivered | ev.t_eff >= late_cutoff(S) }` — orthogonal to origin; applies to **any** delivered work item closed at or after `late_cutoff(S)`. `late_grace_days` changes **only** the `Late` flag; delivery credit (`obs_end`), `Origin` (`s0`, `t0`, `planned`/`added`), scope partition (`t1`), and sprint settlement (`t1 <= settle_bound`) retain their existing boundaries unchanged.
   - **Exhaustive, mutually exclusive 5-way `Origin`** for every `h.id in delivered` (evaluated in order):
     1. **`Planned`** — `h.id in planned`.
     2. **`Pre-sprint`** — not in `planned` and `ev.t_eff < s0`.

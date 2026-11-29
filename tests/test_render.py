@@ -1684,7 +1684,7 @@ class RunReportTest(unittest.TestCase):
         def add_grace(raw_text):
             data = json.loads(raw_text)
             data["late_grace_days"] = 1
-            data["teams"]["GAMMA"] = {"count": "stories", "late_grace_days": 0}
+            data["teams"]["GAMMA"] = {"count": "stories", "late_grace_days": 2}
             return json.dumps(data)
 
         self.edit("config.json", add_grace)
@@ -1696,9 +1696,32 @@ class RunReportTest(unittest.TestCase):
             page = text(f.read())
         self.assertIn(
             "Late = closed after its sprint end date beyond the team's grace window "
-            "(ALFA: 1 working day; BETA: 1 working day; GAMMA: none).",
+            "(ALFA: 1 working day; BETA: 1 working day; GAMMA: 2 working days).",
             page,
         )
+
+    def test_report_and_person_settle_at_t1_before_grace_expires(self):
+        # Sprint 29 ends Sat 2026-11-07; t1 in Europe/Zurich (CET +01) is 2026-11-07T23:00:00Z.
+        # With late_grace_days=1 (Mon 2026-11-09 grace, cutoff 2026-11-09T23:00:00Z), a cache
+        # fetched at exact t1 still settles Sprint 29 for both `report` and `person`.
+        self.edit("config.json", lambda raw: json.dumps({**json.loads(raw), "late_grace_days": 1}))
+        cache_path = os.path.join(self.d, CACHE_FILE)
+        with open(cache_path, encoding="utf-8") as f:
+            cache = json.load(f)
+        cache["fetched"] = "2026-11-07T23:00:00Z"
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+
+        code, out = self.run_cli("report", "--offline", "--today", "2026-11-09")
+        self.assertEqual(code, 0, out)
+        self.assertIn("sprint: Sprint 29", out)
+        self.assertNotIn("ended after cached board data", out)
+
+        pcode, pout = self.run_cli("person", MAYA, "--offline", "--today", "2026-11-09")
+        self.assertEqual(pcode, 0, pout)
+        self.assertNotIn("ended after cached board data", pout)
+        with open(os.path.join(self.d, "people", "person_Maya_Brook_2026-11-09.html"), encoding="utf-8") as f:
+            self.assertIn("Sprint 29", text(f.read()))
 
 
 class LateGraceRenderTest(unittest.TestCase):
@@ -1715,8 +1738,8 @@ class LateGraceRenderTest(unittest.TestCase):
         self.assertEqual(base_none, base_default)
         self.assertEqual(base_none, base_omitted)
 
-        # Non-int payload values are NOT coerced via int(...) and fall back to legacy 0.
-        for bad in (True, False, "1", -1, 1.5, None):
+        # Invalid or out-of-range payload values are NOT coerced and fall back to legacy 0.
+        for bad in (True, False, "1", -1, 1.5, None, 366):
             with self.subTest(bad=bad):
                 self.assertEqual(_footnote(False, [{"team": "ALFA", "late_grace_days": bad}]), base_none)
 
@@ -1838,6 +1861,49 @@ class LateGraceRenderTest(unittest.TestCase):
             mgr1,
         )
         self.assertEqual(dm0, dm1)
+
+    def test_render_manager_shared_roster_mixed_grace_chips(self):
+        b = Board().sprint("Sprint 29", "2026-10-26", "2026-11-06")
+        # Shared roster item #101 closes Mon 2026-11-09 (inside grace=1 for ALFA, Late for BETA grace=0).
+        b.item(101, title="Shared checkout").at(
+            "2026-10-26 09:00", iteration="Proj\\Sprint 29", assigned=MAYA, state="Active"
+        ).at("2026-11-08 09:00", assigned=LENA, state="Active").at("2026-11-09 10:00", state="Closed")
+        # ALFA-only item #102 closes Tue 2026-11-10 (still Late under grace=1).
+        b.item(102, title="Late tax rule").at(
+            "2026-10-26 09:00", iteration="Proj\\Sprint 29", assigned=IVAN, state="Active"
+        ).at("2026-11-10 10:00", state="Closed")
+        data = b.cache()
+        sprint = data["iterations"][0]
+        cfg = Config(
+            timezone="Europe/Zurich",
+            waiting_states=["Ready for QA"],
+            teams={
+                "ALFA": {"count": "stories", "late_grace_days": 1},
+                "BETA": {"count": "stories", "late_grace_days": 0},
+            },
+        )
+        res = [
+            team_sprint(data, cfg, PEOPLE, tm, sprint, Notes(), {}, today=date(2026, 11, 13))
+            for tm in ("ALFA", "BETA")
+        ]
+        html = render_manager("Sprint 29", res, GEN, "2026-11-13 08:00 CET")
+        alfa_card, beta_card = html.split('<article class="squad">')[1:3]
+        # ALFA (grace=1): #101 unchipped, #102 still chipped
+        self.assertIn("Delivered items (2, 1 late)", alfa_card)
+        self.assertIn("Shared checkout", alfa_card)
+        self.assertIn("Late tax rule", alfa_card)
+        self.assertEqual(alfa_card.count('<span class="chip amber">Late</span>'), 1)
+        row_101_alfa = next(r for r in alfa_card.split("<tr>") if "Shared checkout" in r)
+        row_102_alfa = next(r for r in alfa_card.split("<tr>") if "Late tax rule" in r)
+        self.assertNotIn("chip amber", row_101_alfa)
+        self.assertIn('<span class="chip amber">Late</span>', row_102_alfa)
+        # BETA (grace=0): shared #101 IS chipped
+        self.assertIn("Delivered items (1, 1 late)", beta_card)
+        row_101_beta = next(r for r in beta_card.split("<tr>") if "Shared checkout" in r)
+        self.assertIn('<span class="chip amber">Late</span>', row_101_beta)
+        # Mixed footnote + shared-roster deduplication notice both present
+        self.assertIn("(ALFA: 1 working day; BETA: none).", html)
+        self.assertIn("do not sum delivered totals", html)
 
 
 if __name__ == "__main__":

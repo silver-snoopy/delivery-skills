@@ -329,6 +329,22 @@ class InitTest(unittest.TestCase):
         self.assertEqual(reloaded.theme, "/brand/acme")
         self.assertEqual(reloaded.theme_reports, ["manager", "person"])
 
+    def test_init_preserves_late_grace_days_global_and_per_team(self):
+        from ledger.config import Config, save_config
+
+        cfg = Config(
+            timezone="Europe/Zurich",
+            teams={"alfa": {"late_grace_days": 0}},
+            late_grace_days=2,
+        )
+        save_config(self.d, cfg)
+        code, _ = self.run_init()
+        self.assertEqual(code, 0)
+        reloaded = load_config(self.d)
+        self.assertEqual(reloaded.late_grace_days, 2)
+        self.assertEqual(reloaded.teams["alfa"]["late_grace_days"], 0)
+        self.assertEqual(reloaded.teams["alfa"]["count"], "stories")
+
 
 if __name__ == "__main__":
     unittest.main()

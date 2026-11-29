@@ -162,23 +162,24 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 - **Rules:**
   - `delivered = { h.id | closed_in(h, S.path, obs_end) and owned_delivered(h, obs_end) }`.
   - `delivered_planned = delivered ∩ planned`.
-  - `late = { h.id in delivered | ev.t_eff >= t1 }` — orthogonal to origin; applies to **any** delivered work item closed at or after sprint end `t1`.
+  - Let `grace = late_grace_days_of(cfg, team)` from top-level `late_grace_days` (default `0`, whole number `0..365`) or per-team override `teams.<TEAM>.late_grace_days`. Define `late_cutoff(S) = day_end(add_workdays(S.end, grace), timezone)` (exclusive local midnight after advancing `grace` Mon–Fri working days from `S.end`; equals `t1` when `grace == 0`).
+  - `late = { h.id in delivered | ev.t_eff >= late_cutoff(S) }` — orthogonal to origin; applies to **any** delivered work item closed at or after `late_cutoff(S)`. Delivery credit, scope (`planned`, `carry`, `handed_off`, `removed`, `added`), `Origin`, and sprint settlement (`t1 <= settle_bound`) continue to use `t1` unchanged.
   - **Exhaustive, mutually exclusive 5-way `Origin`** for every `h.id in delivered` (evaluated in order):
     1. **`Planned`** — `h.id in planned`.
     2. **`Pre-sprint`** — not in `planned` and `ev.t_eff < s0`.
     3. **`Day 1`** — not in `planned` and `s0 <= ev.t_eff < t0` (created or moved onto the sprint on day 1 and delivered the same day before plan freeze).
     4. **`Added`** — not in `planned`, `ev.t_eff >= t0`, and `h.id in added` (has an in-sprint pre-delivery open witness).
-    5. **`Direct / post-sprint close`** — not in `planned`, `ev.t_eff >= t0`, and not in `added` (created directly as closed in-sprint, or entered and closed after `t1`; carries an amber `Late` chip whenever `ev.t_eff >= t1`).
+    5. **`Direct / post-sprint close`** — not in `planned`, `ev.t_eff >= t0`, and not in `added` (created directly as closed in-sprint, or entered and closed after `t1`; carries an amber `Late` chip whenever `ev.t_eff >= late_cutoff(S)`).
 - **Outcome:**
   - Manager tile 1: **`|delivered_planned| of |planned|`** (`planned work items delivered`).
   - Manager tile 2: **`|delivered|`** (`work items delivered in total`).
-  - Manager **`Delivered items (N[, K late])`** panel showing `Work item`, `Title`, `Origin`, and an optional `Late` column with amber `Late` chips when any delivered item closed after `t1`.
+  - Manager **`Delivered items (N[, K late])`** panel showing `Work item`, `Title`, `Origin`, and an optional `Late` column with amber `Late` chips when any delivered item closed at or after `late_cutoff(S)` (i.e. after `S.end` when `late_grace_days == 0`, or after the last day of the configured working-day grace window).
 
 ### 3.3 Planned Items Carried Over (`carry`), Handed Off (`handed_off`), Removed (`removed`), and Times Carried
 
 - **Input:** Every `id in planned \ delivered_planned`; sprint-end snapshot `row1 = state_before(h, t1)`; `sprint_at` (§2.1).
 - **Rules:**
-  - **Late settlement guard:** A late close in `[t1, obs_end)` supersedes `carry` **only if `id in delivered_planned`** (meaning `owned_delivered` is `True`). If a planned item was open at `t1` and closed later on `S.path` *without* our delivery credit, it is not in `delivered_planned` and is classified strictly by its `t1` state (with an `external_handoff_away` or `roster_handoff` notice on `dm_`).
+  - **Post-sprint settlement guard:** A post-sprint close in `[t1, obs_end)` (whether inside a `late_grace_days` window or flagged `Late` at `>= late_cutoff(S)`) supersedes `carry` **only if `id in delivered_planned`** (meaning `owned_delivered` is `True`). If a planned item was open at `t1` and closed later on `S.path` *without* our delivery credit, it is not in `delivered_planned` and is classified strictly by its `t1` state (with an `external_handoff_away` or `roster_handoff` notice on `dm_`).
   - Let `later = sprint_at.get(row1["iteration"])` if `row1` else `None`, and let `eligible_later` be `True` when `later` is a valid sprint starting after `S.start` under `same_iteration_root(later, S)` (honoring pinned `iteration_root` and surviving Year/FY/Quarter/Half/PI/Release rollovers).
   - **`still_open_ours(h, t1)`** `= row1 is not None and not is_closed(row1) and is_counted_at(h, t1) and (row1["iteration"] == S.path or eligible_later) and ours_open(h, t1)`.
   - **4-way Scope partition (`planned = delivered_planned ⊔ carry ⊔ handed_off ⊔ removed`):**
@@ -339,7 +340,7 @@ All metrics below are evaluated under the single exclusive observation bound `ob
 - **Rules:** Three explicit person relations govern per-person metrics and signals:
   1. **`contributed_delivery(person, h)`** (for `h in team.delivered`): matches the winning branch of `owned_delivered` — Branch 1 (`person_build_us > 0`), Branch 2 (`our_build_us == 0` and `person_prot_us > 0`), or Branch 3 (closing fallback assignee set). Drives `Nothing delivered` and `bin/ledger person`. *(Per-person participation counts are not summed to equal team deliveries.)*
   2. **`responsible_now(person, h, boundary_ts)`** (for `ours_open` items): current team assignee on open building/open children or parent in unprotected states, or last internal builder (falling back to current/last internal protected assignee) in protected states; falls back to `"Unassigned"` if none. Drives `owner()`, `oldest`, and running `No work`.
-  3. **`participated_in_sprint(person, h, S, upper)`**: positive `person_build_us` or `person_prot_us` in `[s0, upper)`, OR `contributed_delivery` (**including closed-sprint late deliveries with `ev.t_eff >= t1`** on closed sprints so late closes never fire contradictory `RED: No work`), OR `responsible_now`. Closed `No work` requires zero participation; running `No work` (only when `now > s0`) requires zero open `responsible_now` **and** zero participation so far — so finishing all sprint work on Thursday never fires a false `RED: No work` on Friday.
+  3. **`participated_in_sprint(person, h, S, upper)`**: positive `person_build_us` or `person_prot_us` in `[s0, upper)`, OR `contributed_delivery` (**including closed-sprint post-sprint deliveries with `ev.t_eff >= t1`, regardless of `late_grace_days`** on closed sprints so post-sprint or late closes never fire contradictory `RED: No work`), OR `responsible_now`. Closed `No work` requires zero participation; running `No work` (only when `now > s0`) requires zero open `responsible_now` **and** zero participation so far — so finishing all sprint work on Thursday never fires a false `RED: No work` on Friday.
 - **CLI `worked on:` explicit dispositions:** Each `TEAM worked on: #ID TITLE (<disposition>)` line uses one of eight exact dispositions:
   - `delivered` — delivered in this sprint while owned by our team (and not reopened-open at `t1`).
   - `reopened (in progress)` — delivered in this or an earlier sprint, reopened before sprint end, and still open and ours at `t1`.

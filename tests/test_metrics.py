@@ -1,9 +1,19 @@
 import unittest
-from datetime import date
+from datetime import date, datetime
 
 from ledger.config import Config, Notes, Person
-from ledger.metrics import histories, is_onboarding, level_of, percentile, team_sprint, team_sprints
-from ledger.replay import parse_ts
+from ledger.metrics import (
+    histories,
+    is_onboarding,
+    level_of,
+    percentile,
+    shared_roster_ids,
+    team_actions,
+    team_sprint,
+    team_sprints,
+)
+from ledger.render import render_dm, render_person
+from ledger.replay import day_end, local_tz, parse_ts, to_us
 from tests.fixture import Board
 
 MAYA, IVAN, LENA, PO = (
@@ -540,6 +550,315 @@ class SprintFigureTests(unittest.TestCase):
         self.assertEqual(
             t_first["po_satisfaction"], {"score": 4, "comment": "", "before": None, "before_sprint": None}
         )
+
+
+class LateGraceDaysTests(unittest.TestCase):
+    def _cfg(self, grace=0, teams=None, tz="Europe/Zurich"):
+        return Config(
+            timezone=tz,
+            waiting_states=["Ready for QA"],
+            hold_states=["On Hold"],
+            teams=teams if teams is not None else {"ALFA": {"count": "stories"}, "BETA": {"count": "tasks"}},
+            late_grace_days=grace,
+        )
+
+    def test_grace_zero_monday_after_friday_is_late(self):
+        b = Board().sprint("S1", "2026-10-26", "2026-11-06")  # Mon .. Fri
+        b.item(1).at("2026-10-26 09:00", iteration="Proj\\S1", assigned=MAYA, state="Active").at(
+            "2026-11-09 09:00", state="Closed"
+        )
+        t = run(b, "ALFA", "S1", cfg=self._cfg(grace=0))
+        self.assertEqual(t["late_grace_days"], 0)
+        self.assertEqual(t["late"], [1])
+        self.assertTrue(t["delivered_items"][0]["late"])
+
+    def test_grace_one_friday_thursday_saturday_sunday_boundaries(self):
+        # Friday end (2026-11-06) + grace 1 -> Mon 23:59 NOT Late, Tue 00:00 IS Late
+        bf = Board().sprint("SF", "2026-10-26", "2026-11-06")
+        bf.item(1).at("2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active").at(
+            "2026-11-09 23:59", state="Closed"
+        )
+        bf.item(2).at("2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active").at(
+            "2026-11-10 00:00", state="Closed"
+        )
+        tf = run(bf, "ALFA", "SF", cfg=self._cfg(grace=1))
+        self.assertEqual(tf["delivered"], [1, 2])
+        self.assertEqual(tf["late"], [2])
+
+        # Thursday end (2026-11-05) + grace 1 -> Fri 23:59 NOT Late, Sat 00:00 IS Late
+        bth = Board().sprint("STh", "2026-10-26", "2026-11-05")
+        bth.item(1).at("2026-10-26 09:00", iteration="Proj\\STh", assigned=MAYA, state="Active").at(
+            "2026-11-06 23:59", state="Closed"
+        )
+        bth.item(2).at("2026-10-26 09:00", iteration="Proj\\STh", assigned=MAYA, state="Active").at(
+            "2026-11-07 00:00", state="Closed"
+        )
+        tth = run(bth, "ALFA", "STh", cfg=self._cfg(grace=1))
+        self.assertEqual(tth["delivered"], [1, 2])
+        self.assertEqual(tth["late"], [2])
+
+        # Saturday end (2026-11-07) + grace 1 -> Sun & Mon NOT Late, Tue 00:00 IS Late
+        bsa = Board().sprint("SSa", "2026-10-26", "2026-11-07")
+        bsa.item(1).at("2026-10-26 09:00", iteration="Proj\\SSa", assigned=MAYA, state="Active").at(
+            "2026-11-08 15:00", state="Closed"
+        )
+        bsa.item(2).at("2026-10-26 09:00", iteration="Proj\\SSa", assigned=MAYA, state="Active").at(
+            "2026-11-09 23:59", state="Closed"
+        )
+        bsa.item(3).at("2026-10-26 09:00", iteration="Proj\\SSa", assigned=MAYA, state="Active").at(
+            "2026-11-10 00:00", state="Closed"
+        )
+        tsa = run(bsa, "ALFA", "SSa", cfg=self._cfg(grace=1))
+        self.assertEqual(tsa["delivered"], [1, 2, 3])
+        self.assertEqual(tsa["late"], [3])
+
+        # Sunday end (2026-11-08) + grace 1 -> Mon 23:59 NOT Late, Tue 00:00 IS Late
+        bsu = Board().sprint("SSu", "2026-10-26", "2026-11-08")
+        bsu.item(1).at("2026-10-26 09:00", iteration="Proj\\SSu", assigned=MAYA, state="Active").at(
+            "2026-11-09 23:59", state="Closed"
+        )
+        bsu.item(2).at("2026-10-26 09:00", iteration="Proj\\SSu", assigned=MAYA, state="Active").at(
+            "2026-11-10 00:00", state="Closed"
+        )
+        tsu = run(bsu, "ALFA", "SSu", cfg=self._cfg(grace=1))
+        self.assertEqual(tsu["delivered"], [1, 2])
+        self.assertEqual(tsu["late"], [2])
+
+    def test_grace_two_friday_and_thursday_ends(self):
+        # Friday end (2026-11-06) + grace 2 -> Tue 23:59 NOT Late, Wed 00:00 IS Late
+        bf = Board().sprint("SF", "2026-10-26", "2026-11-06")
+        bf.item(1).at("2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active").at(
+            "2026-11-10 23:59", state="Closed"
+        )
+        bf.item(2).at("2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active").at(
+            "2026-11-11 00:00", state="Closed"
+        )
+        tf = run(bf, "ALFA", "SF", cfg=self._cfg(grace=2))
+        self.assertEqual(tf["late"], [2])
+
+        # Thursday end (2026-11-05) + grace 2 -> Mon 23:59 NOT Late, Tue 00:00 IS Late
+        bth = Board().sprint("STh", "2026-10-26", "2026-11-05")
+        bth.item(1).at("2026-10-26 09:00", iteration="Proj\\STh", assigned=MAYA, state="Active").at(
+            "2026-11-09 23:59", state="Closed"
+        )
+        bth.item(2).at("2026-10-26 09:00", iteration="Proj\\STh", assigned=MAYA, state="Active").at(
+            "2026-11-10 00:00", state="Closed"
+        )
+        tth = run(bth, "ALFA", "STh", cfg=self._cfg(grace=2))
+        self.assertEqual(tth["late"], [2])
+
+    def test_obs_end_boundary_at_exact_cutoff(self):
+        b = Board("Europe/Zurich").sprint("SF", "2026-10-26", "2026-11-06")
+        b.item(1).at("2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active").at(
+            "2026-11-10 00:00", state="Closed"
+        )
+        data = b.cache()
+        sprint = data["iterations"][0]
+        cfg = self._cfg(grace=1)
+        cutoff = to_us(day_end(date(2026, 11, 9), local_tz("Europe/Zurich")))
+        at_cut = team_sprint(data, cfg, PEOPLE, "ALFA", sprint, Notes(), {}, obs_end=cutoff)
+        self.assertEqual(at_cut["delivered"], [])
+        self.assertEqual(at_cut["late"], [])
+        after_cut = team_sprint(data, cfg, PEOPLE, "ALFA", sprint, Notes(), {}, obs_end=cutoff + 1)
+        self.assertEqual(after_cut["delivered"], [1])
+        self.assertEqual(after_cut["late"], [1])
+
+    def test_timezone_and_zurich_dst_transitions(self):
+        # Spring forward: Sun 2026-03-29 (CET +01 -> CEST +02).
+        # Fri 2026-03-27 + grace 1 -> Mon 2026-03-30 23:59:59 CEST (21:59:59Z) NOT Late,
+        # Tue 2026-03-31 00:00:00 CEST (22:00:00Z) IS Late.
+        bs = Board("Europe/Zurich").sprint("Spring", "2026-03-16", "2026-03-27")
+        bs.item(1).at("2026-03-16 09:00", iteration="Proj\\Spring", assigned=MAYA, state="Active").at(
+            "2026-03-30 23:59", state="Closed"
+        )
+        bs.item(2).at("2026-03-16 09:00", iteration="Proj\\Spring", assigned=MAYA, state="Active").at(
+            "2026-03-31 00:00", state="Closed"
+        )
+        ts = run(bs, "ALFA", "Spring", cfg=self._cfg(grace=1))
+        self.assertEqual(ts["delivered"], [1, 2])
+        self.assertEqual(ts["late"], [2])
+
+        # Fall back: Sun 2026-10-25 (CEST +02 -> CET +01).
+        # Fri 2026-10-23 + grace 1 -> Mon 2026-10-26 23:59:59 CET (22:59:59Z) NOT Late,
+        # Tue 2026-10-27 00:00:00 CET (23:00:00Z) IS Late.
+        bf = Board("Europe/Zurich").sprint("Fall", "2026-10-12", "2026-10-23")
+        bf.item(1).at("2026-10-12 09:00", iteration="Proj\\Fall", assigned=MAYA, state="Active").at(
+            "2026-10-26 23:59", state="Closed"
+        )
+        bf.item(2).at("2026-10-12 09:00", iteration="Proj\\Fall", assigned=MAYA, state="Active").at(
+            "2026-10-27 00:00", state="Closed"
+        )
+        tf = run(bf, "ALFA", "Fall", cfg=self._cfg(grace=1))
+        self.assertEqual(tf["delivered"], [1, 2])
+        self.assertEqual(tf["late"], [2])
+
+    def test_grace_preserves_planned_delivery_and_direct_post_sprint_origin(self):
+        b = Board().sprint("SF", "2026-10-26", "2026-11-06")
+        b.item(1, title="Planned grace close").at(
+            "2026-10-26 09:00", iteration="Proj\\SF", assigned=MAYA, state="Active"
+        ).at("2026-11-09 10:00", state="Closed")
+        b.item(2, title="Direct post-sprint close").at(
+            "2026-11-09 11:00", iteration="Proj\\SF", assigned=IVAN, state="Closed"
+        )
+        t = run(b, "ALFA", "SF", cfg=self._cfg(grace=1))
+        self.assertEqual(t["planned"], [1])
+        self.assertEqual(t["delivered_planned"], [1])
+        self.assertEqual(t["carry"], [])
+        self.assertEqual(t["added"], [])
+        self.assertEqual(t["delivered"], [1, 2])
+        self.assertEqual(t["late"], [])
+        self.assertEqual(
+            t["delivered_items"],
+            [
+                {
+                    "id": 1,
+                    "title": "Planned grace close",
+                    "planned": True,
+                    "origin": "Planned",
+                    "late": False,
+                },
+                {
+                    "id": 2,
+                    "title": "Direct post-sprint close",
+                    "planned": False,
+                    "origin": "Direct / post-sprint close",
+                    "late": False,
+                },
+            ],
+        )
+
+    def test_per_team_override_precedence_in_team_sprint(self):
+        people = [*PEOPLE, Person("Nadia Kern", ["nadia@vendor.example"], "GAMMA", None, None)]
+        b = Board().sprint("SF", "2026-10-26", "2026-11-06")
+        # Mon close (day 1 after Fri): Late for grace=0, NOT Late for grace=1 or 2
+        # Tue close (day 2 after Fri): Late for grace=0 and 1, NOT Late for grace=2
+        for base, who, typ in (
+            (10, MAYA, "User Story"),
+            (20, LENA, "Task"),
+            (30, "nadia@vendor.example", "User Story"),
+        ):
+            b.item(base + 1, typ).at(
+                "2026-10-26 09:00", iteration="Proj\\SF", assigned=who, state="Active"
+            ).at("2026-11-09 10:00", state="Closed")
+            b.item(base + 2, typ).at(
+                "2026-10-26 09:00", iteration="Proj\\SF", assigned=who, state="Active"
+            ).at("2026-11-10 10:00", state="Closed")
+        cfg = self._cfg(
+            grace=1,
+            teams={
+                "alfa": {"count": "stories"},
+                "BETA": {"count": "tasks", "late_grace_days": 0},
+                "GAMMA": {"count": "stories", "late_grace_days": 2},
+            },
+        )
+        ta = run(b, "ALFA", "SF", people=people, cfg=cfg)
+        tb = run(b, "BETA", "SF", people=people, cfg=cfg)
+        tg = run(b, "GAMMA", "SF", people=people, cfg=cfg)
+        self.assertEqual((ta["late_grace_days"], ta["late"]), (1, [12]))
+        self.assertEqual((tb["late_grace_days"], tb["late"]), (0, [21, 22]))
+        self.assertEqual((tg["late_grace_days"], tg["late"]), (2, []))
+
+    def test_paired_multi_sprint_shared_roster_non_interference(self):
+        b = (
+            Board()
+            .sprint("S28", "2026-10-12", "2026-10-23")
+            .sprint("S29", "2026-10-26", "2026-11-06")
+            .sprint("S30", "2026-11-09", "2026-11-20")
+        )
+        # Prior sprint deliveries for trend/build/throughput
+        b.item(10).at("2026-10-12 09:00", iteration="Proj\\S28", assigned=MAYA, state="Active").at(
+            "2026-10-16 12:00", state="Closed"
+        )
+        b.item(11).at("2026-10-12 09:00", iteration="Proj\\S28", assigned=LENA, state="Active").at(
+            "2026-10-16 12:00", state="Closed"
+        )
+        # Shared roster item 101: Maya builds majority (Oct 26..Nov 8), Lena is last builder (Nov 8..Nov 9)
+        # -> owned by BOTH ALFA and BETA. Closes Mon 2026-11-09 10:00 (inside grace=1, after t1).
+        b.item(101, title="Shared checkout").at(
+            "2026-10-26 09:00", iteration="Proj\\S29", assigned=MAYA, state="Active"
+        ).at("2026-11-08 09:00", assigned=LENA, state="Active").at("2026-11-09 10:00", state="Closed")
+        # ALFA-only item 102 closed Tue 2026-11-10 10:00 (Late even with grace=1)
+        b.item(102, title="Late tax rule").at(
+            "2026-10-26 09:00", iteration="Proj\\S29", assigned=IVAN, state="Active"
+        ).at("2026-11-10 10:00", state="Closed")
+        # Carry-over item 103
+        b.item(103, title="Open retry").at(
+            "2026-10-26 09:00", iteration="Proj\\S29", assigned=IVAN, state="Active"
+        )
+        # Running-sprint item 104
+        b.item(104, title="Running work").at(
+            "2026-11-09 09:00", iteration="Proj\\S30", assigned=MAYA, state="Active"
+        )
+
+        data = b.cache()
+        s29 = next(s for s in data["iterations"] if s["name"] == "S29")
+        s30 = next(s for s in data["iterations"] if s["name"] == "S30")
+        today = date(2026, 11, 13)
+        gen = datetime(2026, 11, 13, 9, 0)
+
+        cfg_base = self._cfg(grace=0, teams={"ALFA": {"count": "stories"}, "BETA": {"count": "stories"}})
+        cfg_mixed = self._cfg(
+            grace=0,
+            teams={
+                "ALFA": {"count": "stories", "late_grace_days": 1},
+                "BETA": {"count": "stories", "late_grace_days": 0},
+            },
+        )
+
+        def eval_all(cfg):
+            s28 = next(s for s in data["iterations"] if s["name"] == "S28")
+            res = [
+                team_sprint(data, cfg, PEOPLE, tm, s29, Notes(), {}, today=today) for tm in ("ALFA", "BETA")
+            ]
+            for r in res:
+                r["actions"] = team_actions(data, cfg, PEOPLE, r["team"], r, s30, today, {})
+            dm_html = render_dm("S29", res, gen, "2026-11-13 08:00 CET")
+            person_pages = {}
+            for p in PEOPLE:
+                rows = []
+                for sp in (s28, s29):
+                    sr = team_sprint(data, cfg, PEOPLE, p.team, sp, Notes(), {}, today=today)
+                    pr = next(x for x in sr["people"] if x["name"] == p.name)
+                    rows.append(
+                        {
+                            "sprint": sp["name"],
+                            "available": pr["available"],
+                            "nominal": pr["nominal"],
+                            "delivered": len(pr["delivered"]),
+                            "in_progress": len(pr["in_progress"]),
+                            "median": pr["median"],
+                            "items": pr["items"],
+                        }
+                    )
+                person_pages[p.name] = (rows, render_person(p, rows, gen))
+            return res, dm_html, person_pages
+
+        res_a, dm_a, ph_a = eval_all(cfg_base)
+        res_b, dm_b, ph_b = eval_all(cfg_mixed)
+
+        # Shared item 101 is Late on BETA (grace=0) and NOT Late on ALFA (grace=1) in mixed run.
+        alfa_b, beta_b = res_b
+        self.assertEqual(alfa_b["late_grace_days"], 1)
+        self.assertEqual(beta_b["late_grace_days"], 0)
+        self.assertEqual(alfa_b["late"], [102])
+        self.assertEqual(beta_b["late"], [101])
+        self.assertFalse(next(d["late"] for d in alfa_b["delivered_items"] if d["id"] == 101))
+        self.assertTrue(next(d["late"] for d in beta_b["delivered_items"] if d["id"] == 101))
+
+        # Everything on ALFA except late_grace_days, late, and delivered_items[*].late is identical.
+        def strip_late(r):
+            clean = {k: v for k, v in r.items() if k not in ("late_grace_days", "late", "delivered_items")}
+            clean["delivered_items"] = [
+                {k: v for k, v in d.items() if k != "late"} for d in r["delivered_items"]
+            ]
+            return clean
+
+        self.assertEqual(strip_late(res_a[0]), strip_late(res_b[0]))
+        self.assertEqual(res_a[1], res_b[1])
+        self.assertEqual(shared_roster_ids(res_a), shared_roster_ids(res_b))
+        self.assertEqual(shared_roster_ids(res_b), {101: ["ALFA", "BETA"]})
+        self.assertEqual(dm_a, dm_b)
+        self.assertEqual(ph_a, ph_b)
 
 
 if __name__ == "__main__":

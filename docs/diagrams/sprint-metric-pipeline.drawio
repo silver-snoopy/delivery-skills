@@ -32,8 +32,8 @@
           <mxGeometry x="850" y="45" width="230" height="70" as="geometry" />
         </mxCell>
 
-        <mxCell id="15" value="&lt;b&gt;Late [t1, obs_end)&lt;/b&gt;&#xa;Closed still on S&#xa;Amber Late chip (all)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
-          <mxGeometry x="1150" y="45" width="180" height="70" as="geometry" />
+        <mxCell id="15" value="&lt;b&gt;Post-Sprint [t1, obs_end)&lt;/b&gt;&#xa;Closed still on S&#xa;Amber Late chip if &amp;gt;= late_cutoff(S)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#16202a;fontSize=12;" vertex="1" parent="10">
+          <mxGeometry x="1140" y="45" width="195" height="70" as="geometry" />
         </mxCell>
 
         <!-- Four Disjoint Planned Outcomes -->

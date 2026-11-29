@@ -15,6 +15,7 @@ from ledger.config import (
     parse_notes,
     parse_staff,
     read_team,
+    root_of_iteration,
     save_config,
     write_team,
 )
@@ -254,6 +255,71 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("ALFA", warnings[0])
         self.assertIn("aaa, zzz", warnings[0])
+
+    def test_iteration_root_validation_and_normalization(self):
+        for raw_root in ("Proj\\TeamA", "Proj\\TeamA\\", "  \\Proj\\TeamA\\\\  "):
+            with self.subTest(iteration_root=raw_root):
+                cfg, warnings = self.load(
+                    {"teams": {"ALFA": {"count": "stories", "iteration_root": raw_root}}}
+                )
+                self.assertEqual(warnings, [])
+                self.assertEqual(cfg.teams["ALFA"]["iteration_root"], "Proj\\TeamA")
+        for bad in ("", "   ", "\\\\", None, 123, []):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as cm:
+                    self.load({"teams": {"ALFA": {"count": "stories", "iteration_root": bad}}})
+                self.assertIn("ALFA", str(cm.exception))
+
+    def test_root_of_iteration_container_and_overlap_guards(self):
+        # Dated parent > 42 days (43 days inclusive) strips; dated parent <= 42 days (42 days inclusive) stays.
+        long_parent = [
+            {"path": "Proj\\Rel43", "name": "Rel43", "start": "2026-10-01", "end": "2026-11-12"},
+            {"path": "Proj\\Rel43\\S1", "name": "S1", "start": "2026-10-01", "end": "2026-10-14"},
+        ]
+        short_parent = [
+            {"path": "Proj\\Rel42", "name": "Rel42", "start": "2026-10-01", "end": "2026-11-11"},
+            {"path": "Proj\\Rel42\\S1", "name": "S1", "start": "2026-10-01", "end": "2026-10-14"},
+        ]
+        self.assertEqual(root_of_iteration("Proj\\Rel43\\S1", long_parent), "Proj")
+        self.assertEqual(root_of_iteration("Proj\\Rel42\\S1", short_parent), "Proj\\Rel42")
+
+        # Multi-level undated period containers strip both Q4 and 2026, preserving project root (len(parts) > 1).
+        multi = [
+            {
+                "path": "Proj\\TeamA\\2026\\Q4\\Sprint 1",
+                "name": "Sprint 1",
+                "start": "2026-10-05",
+                "end": "2026-10-16",
+            },
+            {
+                "path": "Proj\\TeamA\\2026\\Q4\\Sprint 2",
+                "name": "Sprint 2",
+                "start": "2026-10-19",
+                "end": "2026-10-30",
+            },
+        ]
+        self.assertEqual(root_of_iteration("Proj\\TeamA\\2026\\Q4\\Sprint 1", multi), "Proj\\TeamA")
+        self.assertEqual(
+            root_of_iteration(
+                "2026\\Sprint 1",
+                [{"path": "2026\\Sprint 1", "name": "Sprint 1", "start": "2026-10-05", "end": "2026-10-16"}],
+            ),
+            "2026",
+        )
+
+        # Overlap guard: two overlapping sprints under an undated period container preserve Proj\PI-4.
+        overlapping = [
+            {"path": "Proj\\PI-4\\S1", "name": "S1", "start": "2026-10-19", "end": "2026-10-30"},
+            {"path": "Proj\\PI-4\\S2", "name": "S2", "start": "2026-10-26", "end": "2026-11-06"},
+        ]
+        self.assertEqual(root_of_iteration("Proj\\PI-4\\S1", overlapping), "Proj\\PI-4")
+        self.assertEqual(root_of_iteration("Proj\\PI-4\\S2", overlapping), "Proj\\PI-4")
+        # Non-overlapping sprints under the same container strip PI-4.
+        non_overlapping = [
+            {"path": "Proj\\PI-4\\S1", "name": "S1", "start": "2026-10-19", "end": "2026-10-30"},
+            {"path": "Proj\\PI-4\\S2", "name": "S2", "start": "2026-11-02", "end": "2026-11-13"},
+        ]
+        self.assertEqual(root_of_iteration("Proj\\PI-4\\S1", non_overlapping), "Proj")
 
     def test_theme_and_theme_reports_validation(self):
         cfg, warnings = self.load({})

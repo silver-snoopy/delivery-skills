@@ -210,6 +210,48 @@ class FirstPassTest(unittest.TestCase):
                 json.dump({"timezone": "Europe/Zurich"}, f)
             self.assertEqual(load_config(directory).test_states, [])
 
+    def test_on_hold_and_waiting_after_test_do_not_count_as_qa_bounce(self):
+        from ledger.metrics import _Team
+
+        self.cfg.hold_states = ["On Hold"]
+        self.cfg.waiting_states = ["Ready for QA", "Waiting"]
+        self.cfg.test_states = ["Ready for QA"]
+        b = board()
+        # 1: Active -> Ready for QA -> On Hold -> Ready for QA -> Closed (NOT returned)
+        (
+            b.item(1)
+            .at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active")
+            .at("2026-10-28 09:00", state="Ready for QA")
+            .at("2026-10-29 09:00", state="On Hold")
+            .at("2026-10-30 09:00", state="Ready for QA")
+            .at("2026-11-04 09:00", state="Closed")
+        )
+        # 2: Active -> Ready for QA -> Waiting -> Closed (NOT returned)
+        (
+            b.item(2)
+            .at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active")
+            .at("2026-10-28 09:00", state="Ready for QA")
+            .at("2026-10-29 09:00", state="Waiting")
+            .at("2026-11-04 09:00", state="Closed")
+        )
+        # 3: Active -> Ready for QA -> On Hold -> Active -> Ready for QA -> Closed (IS returned!)
+        (
+            b.item(3)
+            .at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active")
+            .at("2026-10-28 09:00", state="Ready for QA")
+            .at("2026-10-29 09:00", state="On Hold")
+            .at("2026-10-30 09:00", state="Active")
+            .at("2026-11-02 09:00", state="Ready for QA")
+            .at("2026-11-04 09:00", state="Closed")
+        )
+        t_res = run(b, "ALFA", "S29", cfg=self.cfg)
+        self.assertEqual(t_res["first_pass"]["returned"], [3])
+        self.assertAlmostEqual(t_res["first_pass"]["share"], 2 / 3)
+        team = _Team(b.cache(), self.cfg, [Person("Maya Brook", [MAYA], "ALFA", None, None)], "ALFA")
+        self.assertFalse(team.returned(team.hist[1]))
+        self.assertFalse(team.returned(team.hist[2]))
+        self.assertTrue(team.returned(team.hist[3]))
+
     def test_reopen_categories(self):
         for state, category, expected in (
             ("New", "Proposed", True),

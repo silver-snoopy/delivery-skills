@@ -194,8 +194,12 @@ class ItemFlagTests(unittest.TestCase):
     def test_stale_active_item(self):
         b = board()
         ask = "Ask whether it is moving and the board is behind, or it is stuck."
-        b.item(1).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active").at("2026-10-30 09:00")
-        b.item(2).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active").at("2026-11-02 09:00")
+        b.item(1).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active").at(
+            "2026-10-30 09:00", tags=["step1"]
+        )
+        b.item(2).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active").at(
+            "2026-11-02 09:00", tags=["step1"]
+        )
         t = run(b, "ALFA", "S29")
         self.assertEqual(
             flags(t, ask=ask),
@@ -234,22 +238,23 @@ class ItemFlagTests(unittest.TestCase):
         for team in ("ALFA", "BETA"):
             self.assertFalse([a for a in run(b, team, "S29")["attention"] if TOM in a["text"]])
 
-    def test_done_without_active_and_reopened_are_grey(self):
+    def test_done_without_active_and_reopened_are_notices(self):
         b = board()
         b.item(1).at("2026-10-27 09:00", iteration=S29, assigned=MAYA).at("2026-11-02 09:00", state="Closed")
         b.item(2).at("2026-10-13 09:00", iteration=S28, assigned=MAYA, state="Active").at(
             "2026-10-20 09:00", state="Closed"
         ).at("2026-10-28 09:00", state="Active").at("2026-11-02 09:00", state="Closed")
         t = run(b, "ALFA", "S29")
+        self.assertEqual(flags(t, "grey"), [])
         self.assertEqual(
-            [(a["level"], a["text"], a["ask"]) for a in flags(t, "grey")],
+            [(n["id"], n["kind"], n["text"]) for n in t["notices"]],
             [
                 (
-                    "grey",
-                    "#1 was closed without ever being in progress.",
-                    "Ask them to move items through Active on the board.",
+                    1,
+                    "no_build_state",
+                    "#1 was delivered without building-state time (build time unmeasured).",
                 ),
-                ("grey", "#2 was reopened.", "Ask why it was reopened."),
+                (2, "reopened", "#2 was reopened."),
             ],
         )
 
@@ -261,8 +266,10 @@ class ItemFlagTests(unittest.TestCase):
             )
         b.item(1).at("2026-10-13 09:00", iteration=S28, assigned=MAYA, state="Active").at(
             "2026-10-26 09:00", iteration=S29
-        ).at("2026-11-06 09:00")
-        b.item(2).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active").at("2026-11-06 09:00")
+        ).at("2026-11-06 09:00", tags=["progress"])
+        b.item(2).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active").at(
+            "2026-11-06 09:00", tags=["progress"]
+        )
         notes = Notes(items={1: "waiting for API"})
         t = run(b, "ALFA", "S29", people=GONE, notes=notes)
         self.assertEqual(t["cycle_window"]["p85"], 3)
@@ -276,7 +283,7 @@ class ItemFlagTests(unittest.TestCase):
                     "badge": "Carry-over",
                     "level": "red",
                     "text": "#1 has been carried over for 2 sprints and is 26 days "
-                    "old, older than the squad's P85 of 3 days.",
+                    "old, older than the team's P85 of 3 days.",
                     "ask": "Record why it was carried over in notes.md.",
                 },
                 {
@@ -285,7 +292,7 @@ class ItemFlagTests(unittest.TestCase):
                     "kind": "old",
                     "badge": "Chase",
                     "level": "amber",
-                    "text": "#2 is 12 days old, older than the squad's P85 of 3 days.",
+                    "text": "#2 is 12 days old, older than the team's P85 of 3 days.",
                     "ask": "Ask what is blocking it.",
                 },
                 {
@@ -305,24 +312,19 @@ class SharedItemTests(unittest.TestCase):
     def test_item_counted_for_two_teams_is_marked_in_each(self):
         gus = Person("Gus Lane", ["gus@vendor.example"], "GAMMA", None, None)
         b = board()
+        # Maya builds 4 days (majority -> ALFA), Gus builds 3 days and closes (last builder -> GAMMA).
         b.item(1).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active").at(
-            "2026-10-30 09:00", assigned=gus.emails[0]
+            "2026-10-31 09:00", assigned=gus.emails[0]
         ).at("2026-11-03 09:00", state="Closed")
         closed(b, 2)
-        want = {
-            "id": 1,
-            "person": "",
-            "kind": "shared",
-            "badge": "Check",
-            "level": "grey",
-            "text": "#1 is counted for teams ALFA and GAMMA.",
-            "ask": "Check that both teams should count it.",
-        }
         for team in ("ALFA", "GAMMA"):
             t = run(b, team, "S29", people=[*PEOPLE, gus])
-            want["person"] = "Maya Brook" if team == "ALFA" else "Gus Lane"
             self.assertIn(1, t["delivered"])
-            self.assertEqual([a for a in flags(t, "grey") if "counted for" in a["text"]], [want])
+            shared = [n for n in t["notices"] if n["kind"] == "shared_roster"]
+            self.assertEqual(
+                [(n["id"], n["text"], n["other_teams"]) for n in shared],
+                [(1, "#1 is counted for teams ALFA and GAMMA.", ["ALFA", "GAMMA"])],
+            )
 
 
 class RestOfSquadTests(unittest.TestCase):
@@ -390,7 +392,7 @@ class StatusTests(unittest.TestCase):
                 "colour": "GREEN",
                 "manual": False,
                 "reason": "80% of planned work items delivered, not counting 1 removed item; no "
-                "carry-over is older than the squad's P85.",
+                "carry-over is older than the team's P85.",
             },
         )
         self.assertEqual(
@@ -399,7 +401,7 @@ class StatusTests(unittest.TestCase):
                 "colour": "AMBER",
                 "manual": False,
                 "reason": "60% of planned work items delivered, not counting 1 removed item; no "
-                "carry-over is older than the squad's P85.",
+                "carry-over is older than the team's P85.",
             },
         )
         self.assertEqual(
@@ -408,7 +410,7 @@ class StatusTests(unittest.TestCase):
                 "colour": "AMBER",
                 "manual": False,
                 "reason": "80% of planned work items delivered, not counting 1 removed item; "
-                "one carry-over (#50) is older than the squad's P85.",
+                "one carry-over (#50) is older than the team's P85.",
             },
         )
         self.assertEqual(
@@ -417,7 +419,7 @@ class StatusTests(unittest.TestCase):
                 "colour": "RED",
                 "manual": False,
                 "reason": "60% of planned work items delivered, not counting 1 removed item; "
-                "one carry-over (#50) is older than the squad's P85.",
+                "one carry-over (#50) is older than the team's P85.",
             },
         )
         self.assertEqual(
@@ -426,7 +428,7 @@ class StatusTests(unittest.TestCase):
                 "colour": "RED",
                 "manual": False,
                 "reason": "80% of planned work items delivered, not counting 1 removed item; "
-                "one carry-over (#50) is older than the squad's P85; #50 has been waiting (in "
+                "one carry-over (#50) is older than the team's P85; #50 has been waiting (in "
                 "a waiting state or blocked) for 11 working days.",
             },
         )
@@ -445,7 +447,7 @@ class StatusTests(unittest.TestCase):
             {
                 "colour": "AMBER",
                 "manual": False,
-                "reason": "80% of planned work items delivered; 2 carry-overs (#50, #51) are older than the squad's P85.",
+                "reason": "80% of planned work items delivered; 2 carry-overs (#50, #51) are older than the team's P85.",
             },
         )
         # Carry-over notes do not change computed status.

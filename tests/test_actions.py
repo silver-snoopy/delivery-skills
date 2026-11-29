@@ -70,7 +70,7 @@ class ActionTests(unittest.TestCase):
         row = self.row(self.actions(b, prior=prior), 7101)
         self.assertEqual(
             row["problem"],
-            "waited in Ready for QA 29 working days; carried over 3 sprints; 48 days old, squad P85 11 days",
+            "waited in Ready for QA 29 working days; carried over 3 sprints; 48 days old, team P85 11 days",
         )
         self.assertNotIn("#7101", row["problem"])
         self.assertNotIn(".;", row["problem"])
@@ -115,13 +115,18 @@ class ActionTests(unittest.TestCase):
             (["held"], "#1 is On Hold for 1 working days.", "On Hold 1 working day"),
             (
                 ["old"],
-                "#1 is 1 days old, older than the squad's P85 of 0 days.",
-                "1 day old, squad P85 0 days",
+                "#1 is 1 days old, older than the team's P85 of 0 days.",
+                "1 day old, team P85 0 days",
+            ),
+            (
+                ["old"],
+                "#1 is 2 days old, older than the team's P85 of 1 days.",
+                "2 days old, team P85 1 day",
             ),
             (
                 ["old"],
                 "#1 is 2 days old, older than the squad's P85 of 1 days.",
-                "2 days old, squad P85 1 day",
+                "2 days old, team P85 1 day",
             ),
             (["carry"], "#1 has been carried over for 1 sprints.", "carried over 1 sprint"),
             (
@@ -151,10 +156,10 @@ class ActionTests(unittest.TestCase):
                     id=1,
                     person="Ada Vale",
                     kinds=["carry"],
-                    problem="#1 has been carried over for 2 sprints and is 1 days old, older than the squad's P85 of 0 days.",
+                    problem="#1 has been carried over for 2 sprints and is 1 days old, older than the team's P85 of 0 days.",
                 )
             ),
-            "carried over 2 sprints; 1 day old, squad P85 0 days",
+            "carried over 2 sprints; 1 day old, team P85 0 days",
         )
         b = board()
         item(b, 1, state="On Hold", category="InProgress")
@@ -220,6 +225,7 @@ class ActionTests(unittest.TestCase):
                 "delivered_planned": [1],
                 "added": [3],
                 "removed": [2, 5],
+                "handed_off": [],
                 "delivered": [1],
                 "held": [],
                 "waiting": [],
@@ -303,8 +309,11 @@ class ActionTests(unittest.TestCase):
     def test_not_started_after_third_working_day_and_weekends(self):
         b = board()
         item(b, 1)
+        day0 = self.actions(b, "2026-11-02")
+        self.assertIsNone(day0["current"])
+        self.assertIn("No running snapshot yet", day0["running_pending_note"])
         for today, day, badge in [
-            ("2026-11-02", 0, None),
+            ("2026-11-03", 1, "On track"),
             ("2026-11-04", 2, "On track"),
             ("2026-11-05", 3, "Not started"),
             ("2026-11-06", 4, "Not started"),
@@ -313,14 +322,14 @@ class ActionTests(unittest.TestCase):
         ]:
             a = self.actions(b, today)
             self.assertEqual(a["current"]["day"], day)
-            self.assertEqual(a["current"]["planned"], [] if day == 0 else [1])
-            if badge:
-                self.assertEqual(self.row(a, 1)["badge"], badge)
-        # A pre-existing commitment is visible on the first day, without future first-day edits.
+            self.assertEqual(a["current"]["planned"], [1])
+            self.assertEqual(self.row(a, 1)["badge"], badge)
+        # Day-0 (sprint start date) suppresses running view; day 1 includes day-1 commitments.
         b = board()
         item(b, 1, "2026-11-01 09:00")
         item(b, 2, "2026-11-02 09:00")
-        self.assertEqual(self.actions(b, "2026-11-02")["current"]["planned"], [1])
+        self.assertIsNone(self.actions(b, "2026-11-02")["current"])
+        self.assertEqual(self.actions(b, "2026-11-03")["current"]["planned"], [1, 2])
 
     def test_midnight_isolation_including_future_activation_close_and_reassignment(self):
         b = board()
@@ -333,7 +342,7 @@ class ActionTests(unittest.TestCase):
         check.at("2026-11-10 08:00", state="Active")
         item(b, 4, "2026-11-10 09:00", state="Active")
         self.assertEqual(self.actions(b), expected)
-        self.assertEqual(self.row(expected, 3)["badge"], "Check")
+        self.assertEqual(self.row(expected, 3)["badge"], "Done")
         self.assertIsNone(self.row(expected, 3)["age"])
 
     def test_grey_reopened_check_and_age(self):
@@ -344,8 +353,9 @@ class ActionTests(unittest.TestCase):
         a = self.actions(b)
         self.assertEqual(
             (self.row(a, 1)["badge"], self.row(a, 1)["kinds"], self.row(a, 1)["age"], self.row(a, 1)["open"]),
-            ("Check", ["reopened"], 8, True),
+            ("On track", [], 1, True),
         )
+        self.assertEqual([(n["id"], n["kind"]) for n in a["notices"]], [(1, "reopened")])
 
     def test_no_work_proposed_leave_onboarding_and_remaining_days(self):
         b = board()
@@ -383,23 +393,30 @@ class ActionTests(unittest.TestCase):
         b = board()
         direct = item(b, 1, state="Active").at("2026-11-05 09:00", assigned=BEA)
         b.item(10, "Task", parent=1).at("2026-11-06 09:00", assigned=ADA, state="Active")
-        for i in (2, 3, 4):
+        for i in (2, 3, 4, 5):
             b.item(i).at("2026-11-02 09:00", iteration=NOW, assigned=OUT, state="Active")
         b.item(20, "Task", parent=2).at("2026-11-03 09:00", assigned=ADA, state="Active")
         b.item(21, "Task", parent=2).at("2026-11-05 09:00", assigned=BEA, state="Active")
         b.item(22, "Task", parent=2).at("2026-11-06 09:00", assigned=ADA, state="Closed")
+        # Open building child handed to external releases Story 3 from our open queue.
         b.item(30, "Task", parent=3).at("2026-11-03 09:00", assigned=ADA, state="Active").at(
             "2026-11-05 09:00", assigned=BEA
         ).at("2026-11-06 09:00", assigned=OUT)
-        # A closed child cannot take ownership from an earlier ours history owner.
+        # Closed child preserves prior internal builder history on Story 4.
         b.item(40, "Task", parent=4).at("2026-11-03 09:00", assigned=ADA, state="Active").at(
             "2026-11-06 09:00", state="Closed", assigned=OUT
         )
+        # Protected child QA handoff keeps Story 5 owned by last internal builder (Bea).
+        b.item(50, "Task", parent=5).at("2026-11-03 09:00", assigned=ADA, state="Active").at(
+            "2026-11-05 09:00", assigned=BEA
+        ).at("2026-11-06 09:00", state="Ready for QA", assigned=OUT)
         a = self.actions(b)
         self.assertEqual(
-            [self.row(a, i)["person"] for i in (1, 2, 3, 4)], ["Bea Reed", "Bea Reed", "Bea Reed", "Ada Vale"]
+            [self.row(a, i)["person"] for i in (1, 2, 4, 5)], ["Ada Vale", "Bea Reed", "Ada Vale", "Bea Reed"]
         )
-        direct.at("2026-11-09 09:00", assigned=ADA)
+        self.assertNotIn(3, [r["id"] for r in a["rows"]])
+        # Closing child 10 leaves parent Story 1's last internal builder (Ada) responsible.
+        direct.at("2026-11-09 09:00", assigned=BEA)
         self.assertEqual(self.row(self.actions(b), 1)["person"], "Ada Vale")
 
     def test_child_activity_prevents_not_started_and_no_work(self):
@@ -463,7 +480,7 @@ class ActionTests(unittest.TestCase):
             "2026-11-09 09:00", iteration=NOW, assigned=ADA
         )
         r = self.row(self.actions(b, prior=closed(b)), 1)
-        self.assertEqual((r["level"], r["badge"]), ("amber", "Chase"))
+        self.assertEqual((r["level"], r["badge"], r["age"]), ("green", "On track", 1))
 
     def test_merge_carry_and_retention_of_all_kinds(self):
         b = board()
@@ -487,12 +504,14 @@ class ActionTests(unittest.TestCase):
         a = self.actions(b, prior=prior, running=False)
         self.assertIsNone(a["current"])
         self.assertEqual(self.row(a, 1)["badge"], "Carry-over")
-        self.assertEqual(self.row(a, 2)["badge"], "Check")
+        self.assertEqual([(n["id"], n["kind"]) for n in a["notices"]], [(2, "no_build_state")])
         self.assertEqual(self.row(a, 1)["sprint"], "Old")
         self.assertIn("No movement", [s["badge"] for s in prior["attention"]])
         self.assertEqual([p["name"] for p in a["people"]], ["Ada Vale", "Bea Reed"])
         empty = self.actions(board(), running=False)
-        self.assertEqual(empty, {"people": [], "rows": [], "current": None})
+        self.assertEqual(
+            empty, {"people": [], "rows": [], "current": None, "notices": [], "running_pending_note": ""}
+        )
         # All working members survive even when no action belongs to them.
         prior["attention"] = []
         self.assertEqual(len(self.actions(b, prior=prior, running=False)["people"]), 2)
@@ -507,11 +526,14 @@ class ActionTests(unittest.TestCase):
 
     def test_running_owner_history_parent_alias_and_task_level(self):
         b = board()
+        # Reassignment away in Active hands off item 1; protected QA handoff keeps item 5 owned by Ada.
         item(b, 1, state="Active").at("2026-11-06 09:00", assigned=OUT)
+        item(b, 5, state="Active").at("2026-11-06 09:00", state="Ready for QA", assigned=OUT)
         item(b, 2, state="Active").at("2026-11-06 09:00", assigned="ADA.ALT@vendor.example")
         people = [Person("Ada Vale", [ADA, "ada.alt@vendor.example"], "ALFA", None, None)]
         a = self.actions(b, people=people)
-        self.assertEqual([self.row(a, i)["person"] for i in (1, 2)], ["Ada Vale", "Ada Vale"])
+        self.assertNotIn(1, [r["id"] for r in a["rows"]])
+        self.assertEqual([self.row(a, i)["person"] for i in (2, 5)], ["Ada Vale", "Ada Vale"])
         cfg = config()
         cfg.teams["ALFA"]["count"] = "tasks"
         b.item(3, "Task").at("2026-11-02 09:00", iteration=NOW, assigned=ADA, state="Active")
@@ -559,7 +581,9 @@ class ActionTests(unittest.TestCase):
         a = self.actions(b, prior=prior, running=False, people=people)
         self.assertEqual(self.row(a, 1)["badge"], "No movement")
         self.assertEqual(self.row(a, 5)["badge"], "Waiting")
-        self.assertEqual(self.row(a, 6)["badge"], "Check")
+        self.assertEqual(
+            [(n["id"], n["kind"]) for n in a["notices"]], [(6, "no_build_state"), (6, "reopened")]
+        )
         self.assertEqual(
             {(r["person"], r["badge"]) for r in a["rows"] if r["id"] is None},
             {("Ada Vale", "Too much WIP"), ("Bea Reed", "Nothing delivered"), ("Cy Lake", "No work")},
@@ -570,8 +594,7 @@ class ActionTests(unittest.TestCase):
             3: "Active with no board change 5 working days",
             4: "Active with no board change 5 working days",
             5: "waited in Ready for QA 5 working days",
-            6: "closed without ever being in progress; reopened",
-            "Ada Vale": "6 items in progress: #1, #2, #3, #4, #5, #6",
+            "Ada Vale": "4 items in progress: #1, #2, #3, #4",
             "Bea Reed": "delivered nothing, 10 available days",
             "Cy Lake": "no item assigned during the sprint, 10 available days",
         }

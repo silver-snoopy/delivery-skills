@@ -56,7 +56,9 @@ def main(argv: list[str] | None = None, client=None, out=None) -> int:
             return run_init(args, client, _ask_for(args, out), out)
         from ledger.render import run_person, run_report
 
-        return (run_report if args.command == "report" else run_person)(args, client, out)
+        return (run_report if args.command == "report" else run_person)(
+            args, client, out, explicit_today=args.today is not None
+        )
     except (AdoError, ValueError) as e:
         print(f"error: {e}", file=out)
         if isinstance(e, AdoError) and e.next_step:

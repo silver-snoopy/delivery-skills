@@ -239,7 +239,7 @@ class CliTest(unittest.TestCase):
             gap_metrics = results[-1]
             gap_manager = re.search(r"<article.*?</article>", pages["manager"], re.S).group()
 
-            report("2026-11-23", closed="Current")
+            report("2026-11-24", closed="Current")
             self.assertTrue(pages["item"]["open"])
             self.assertFalse(pages["item"]["handled"])
             self.assertTrue(pages["item"]["worse"])

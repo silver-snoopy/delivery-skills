@@ -1,6 +1,7 @@
 """`init`: read the board, suggest teams, join dates and counting levels, write config.json and team.csv."""
 
 import os
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import date
@@ -11,10 +12,12 @@ from ledger.config import (
     DEFAULT_NOT_DELIVERED,
     Config,
     Person,
+    is_sprint,
     load_config,
     merge_staff,
     parse_staff,
     read_team,
+    root_of_iteration,
     save_config,
     team_key,
     write_team,
@@ -25,7 +28,7 @@ from ledger.xlsx import match_name, read_vacations, resolve_name
 
 WAITING_WORDS = ("review", "qa", "test", "accept", "wait", "blocked", "verify", "uat")
 HOLD_WORDS = ("hold", "blocked", "impeded")
-TEST_WORDS = ("qa", "test", "review", "verify", "uat", "accept", "resolved")
+TEST_WORDS = ("qa", "test", "verify", "uat", "accept", "resolved")
 TASKS_FACTOR = 5
 TEAM_FILE = "team.csv"
 JOINED_MARGIN = 30
@@ -37,7 +40,7 @@ def _main_area(rows: list[dict]) -> str:
 
 
 def count_stats(data: dict, members: dict[str, list[str]], hs: dict[int, History] | None = None) -> dict:
-    """{team: {"stories": n, "tasks": n, "count": level}} from work items done by each team's members."""
+    """{team: {"stories": n, "tasks": n, "count": level}} using broad assignment discovery on done items."""
     hs = hs if hs is not None else histories(data, DEFAULT_NOT_DELIVERED)
     out = {}
     for team, emails in members.items():
@@ -52,6 +55,22 @@ def count_stats(data: dict, members: dict[str, list[str]], hs: dict[int, History
                 n[level] += 1
         out[team] = {"count": "tasks" if n["tasks"] > TASKS_FACTOR * n["stories"] else "stories", **n}
     return out
+
+
+def infer_iteration_roots(data: dict, members: dict[str, list[str]]) -> dict[str, str]:
+    """Infer container-stripped iteration_root per team from valid dated sprints (1-42 days)."""
+    it_map = {it["path"]: it for it in data.get("iterations") or [] if it.get("path")}
+    root_for = {p: ir for p, it in it_map.items() if is_sprint(it) and (ir := root_of_iteration(p, it_map))}
+    roots: dict[str, str] = {}
+    for team, emails in members.items():
+        mine = {e.lower() for e in emails}
+        counts: dict[str, set[int]] = {}
+        for r in data["revisions"]:
+            if (r.get("assigned") or "").lower() in mine and (root := root_for.get(r.get("iteration") or "")):
+                counts.setdefault(root, set()).add(r["id"])
+        if counts:
+            roots[team] = min(counts, key=lambda root: (-len(counts[root]), root))
+    return roots
 
 
 def _team_emails(pairs: Iterable[tuple[str, list[str]]]) -> dict[str, list[str]]:
@@ -131,17 +150,21 @@ def suggest(
         if states[s] in ("InProgress", "Resolved") and any(w in s.lower() for w in WAITING_WORDS)
     ]
     hold = [s for s in names if any(w in s.lower() for w in HOLD_WORDS)]
+    uat_re = re.compile(r"(?:^|[^a-zA-Z])uat(?:$|[^a-zA-Z])|(?<![A-Z])UAT(?![A-Z])")
     test = [
         s
         for s in names
-        if states[s] in ("InProgress", "Resolved") and any(w in s.lower() for w in TEST_WORDS)
+        if states[s] in ("Proposed", "InProgress", "Resolved")
+        and any(uat_re.search(s) if w == "uat" else w in s.lower() for w in TEST_WORDS)
     ]
     closures = {
         (r["id"], r["reason"]) for r in data["revisions"] if r["category"] in ("Completed", "Removed")
     }
+    members = _team_emails((p["team"], p["emails"]) for p in people)
     return {
         "people": people,
-        "teams": count_stats(data, _team_emails((p["team"], p["emails"]) for p in people)),
+        "teams": count_stats(data, members),
+        "iteration_roots": infer_iteration_roots(data, members),
         "reasons": Counter(reason for _, reason in closures),
         "states": [{"name": s, "category": states[s]} for s in names],
         "waiting": waiting,
@@ -273,7 +296,9 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
         if k.name not in staff:
             k.left = k.left or today
             people.append(k)
-    stats = count_stats(data, _team_emails((p.team, p.emails) for p in people if not p.left))
+    active_members = _team_emails((p.team, p.emails) for p in people if not p.left)
+    stats = count_stats(data, active_members)
+    sug["iteration_roots"] = infer_iteration_roots(data, active_members)
     for team, st in stats.items():
         entry = cfg.teams.setdefault(team_key(cfg.teams, team), {})
         if not entry.get("count"):
@@ -284,12 +309,9 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
             entry["count"] = _ask_valid(ask, prompt, st["count"], _level)
     cfg.organization, cfg.project, cfg.query, cfg.timezone = org or "", project or "", args.query, tz
     cfg.staff, cfg.vacations = os.path.abspath(args.staff), os.path.abspath(args.vacations)
-    if not cfg.waiting_states:
-        cfg.waiting_states = sug["waiting"]
-    if not cfg.hold_states:
-        cfg.hold_states = sug["hold"]
-    if not cfg.test_states:
-        cfg.test_states = sug["test"]
+    cfg.waiting_states = cfg.waiting_states or sug["waiting"]
+    cfg.hold_states = cfg.hold_states or sug["hold"]
+    cfg.test_states = cfg.test_states or sug["test"]
     save_cache(d, data, warn)
     cache = cache_path(d)
     write_team(team_path, people)
@@ -318,8 +340,11 @@ def _summary(out, people, stats, cfg, sug, unmatched, warnings, paths) -> None:
         w(f"  {p.name} | team {p.team or '(none)'} | joined {p.joined or 'unknown'}{left}")
     w("Counting level:")
     for team, st in stats.items():
-        count_label = _count_text(cfg.teams[team_key(cfg.teams, team)]["count"])
-        w(f"  {team} counts {count_label} (done in the window: {st['tasks']} tasks, {st['stories']} stories)")
+        entry = cfg.teams[team_key(cfg.teams, team)]
+        root = entry.get("iteration_root") or sug.get("iteration_roots", {}).get(team)
+        note = f", iteration root: {root}" if root else ""
+        done = f"(done in the window: {st['tasks']} tasks, {st['stories']} stories)"
+        w(f"  {team} counts {_count_text(entry['count'])} {done}{note}")
     w("States (waiting states in the config are marked *):")
     for s in sug["states"]:
         mark = "*" if s["name"] in cfg.waiting_states else " "

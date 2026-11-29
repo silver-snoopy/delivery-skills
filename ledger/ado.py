@@ -161,10 +161,6 @@ def lit(text: str) -> str:
     return text.replace("'", "''")
 
 
-def _quote(text: str) -> str:
-    return urllib.parse.quote(text, safe="")
-
-
 def _chunks(items: list, size: int = BATCH):
     for i in range(0, len(items), size):
         yield items[i : i + size]
@@ -226,7 +222,8 @@ class Client:
             raise
 
     def categories(self, wtype: str) -> dict[str, str]:
-        res = self.http("GET", self._api(f"wit/workitemtypes/{_quote(wtype)}/states"), None)
+        q = urllib.parse.quote(wtype, safe="")
+        res = self.http("GET", self._api(f"wit/workitemtypes/{q}/states"), None)
         return {s["name"]: s.get("category") for s in res.get("value") or []}
 
     def iterations(self) -> list[dict]:
@@ -272,10 +269,6 @@ class Client:
             return [t["name"] for t in (res.get(key) or {}).get("workItemTypes") or []]
 
         return {"stories": names("requirementBacklog"), "tasks": names("taskBacklog")}
-
-
-def _id_list(ids: list[int]) -> str:
-    return f"({','.join(str(i) for i in ids)})"
 
 
 def _flatten(raw: dict, categories: dict[tuple[str, str], str]) -> dict:
@@ -326,32 +319,59 @@ def fetch(
     warn: Callable[[str], None] = lambda line: None,
     known: Sequence[int] = (),
 ) -> dict:
-    """Revisions of the query's items, their children, items assigned to `emails` since
-    `history_days` before `today` and the `known` (cached) items; raises AdoError when nothing
-    comes back. "requested" lists every id asked for, for save_cache."""
+    """Revisions of the query's items, items assigned to `emails` since `history_days` before
+    `today`, the `known` (cached) items, direct children of those merged items, and parent items
+    of unlisted Bugs (to resolve Bug counting level); raises AdoError when nothing comes back.
+    "requested" lists every id asked for, for save_cache."""
+    started = datetime.now(UTC)
     since = date.fromordinal(today.toordinal() - history_days)
     query_ids = set(client.query_ids(query, since))
-    ids = set(query_ids)
+    ever_ids: set[int] = set()
     scope = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND "
-    for chunk in _chunks(sorted(ids)):
-        ids.update(client.wiql(scope + "[System.Parent] IN " + _id_list(chunk)))
     for chunk in _chunks(sorted(emails), 20):
         ever = " OR ".join(f"[System.AssignedTo] EVER '{lit(e)}'" for e in chunk)
-        ids.update(client.wiql(f"{scope}[System.ChangedDate] >= '{since.isoformat()}' AND ({ever})"))
-    ids |= set(known)
+        ever_ids.update(client.wiql(f"{scope}[System.ChangedDate] >= '{since.isoformat()}' AND ({ever})"))
+    expand_roots = query_ids | ever_ids
+    ids = set(expand_roots) | set(known)
+    for chunk in _chunks(sorted(expand_roots)):
+        ids.update(client.wiql(scope + f"[System.Parent] IN ({','.join(map(str, chunk))})"))
+    bug_parents: list[int] = []
     with ThreadPoolExecutor(WORKERS) as pool:
         raws = [r for revs in pool.map(client.revisions, sorted(ids)) for r in revs]
+        if not raws:
+            raise AdoError(
+                "the query returned no work items", "check the query and your access to its area paths"
+            )
+        levels = client.levels()
+        if "Bug" not in set(levels.get("stories") or ()) | set(levels.get("tasks") or ()):
+            all_bug_parents = {
+                p
+                for r in raws
+                if (f := r.get("fields") or {}).get("System.WorkItemType") == "Bug"
+                and isinstance(p := f.get("System.Parent"), int)
+            }
+            bug_parents = sorted(all_bug_parents - ids)
+            if bug_parents:
+                ids.update(bug_parents)
+                raws.extend(r for revs in pool.map(client.revisions, bug_parents) for r in revs)
+            expand_bp = sorted((all_bug_parents - expand_roots) & {r["id"] for r in raws})
+            extra_kids: set[int] = set()
+            for chunk in _chunks(expand_bp):
+                extra_kids.update(client.wiql(scope + f"[System.Parent] IN ({','.join(map(str, chunk))})"))
+            if new_kids := sorted(extra_kids - ids):
+                ids.update(new_kids)
+                raws.extend(r for revs in pool.map(client.revisions, new_kids) for r in revs)
     types = sorted(
         {t for r in raws for t in [(r.get("fields") or {}).get("System.WorkItemType")] if isinstance(t, str)}
     )
     categories = {(t, state): cat for t in types for state, cat in client.categories(t).items()}
     rows = [_flatten(raw, categories) for raw in raws]
-    if not rows:
-        raise AdoError(
-            "the query returned no work items", "check the query and your access to its area paths"
-        )
     rows.sort(key=lambda r: (r["id"], r["rev"]))
     found = {r["id"] for r in rows}
+
+    def _sample(xs: list[int]) -> str:
+        return ", ".join(f"#{i}" for i in xs[:5]) + (", ..." if len(xs) > 5 else "")
+
     missing = query_ids - found - set(known)
     if missing:
         warn(
@@ -360,17 +380,28 @@ def fetch(
         )
     gone = sorted(set(known) - found)
     if gone:
-        gone_sample = ", ".join(f"#{i}" for i in gone[:5]) + (", ..." if len(gone) > 5 else "")
         warn(
             f"{len(gone)} saved work items returned no history and were dropped (deleted or no longer "
-            f"readable): {gone_sample}"
+            f"readable): {_sample(gone)}"
+        )
+    missing_bug_parents = sorted(set(bug_parents) - found)
+    if missing_bug_parents:
+        warn(
+            f"{len(missing_bug_parents)} parent work items of unlisted Bugs returned no history "
+            f"(Bug counting level may default to stories): {_sample(missing_bug_parents)}"
+        )
+    missing_expanded = sorted((ids - found) - query_ids - set(known) - set(bug_parents))
+    if missing_expanded:
+        warn(
+            f"{len(missing_expanded)} expanded child or assigned work items returned no history "
+            f"(possible area-path permission gaps): {_sample(missing_expanded)}"
         )
     iterations = client.iterations()
     iterations.sort(key=lambda i: (i["start"], i["path"]))
     parents = client.titles(sorted({r["parent"] for r in rows if r["parent"] is not None}))
     data = {
-        "fetched": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "levels": client.levels(),
+        "fetched": started.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "levels": levels,
         "iterations": iterations,
         "revisions": rows,
         "parents": parents,

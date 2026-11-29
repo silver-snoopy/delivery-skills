@@ -133,7 +133,12 @@ class DocsTest(unittest.TestCase):
             ["git", "ls-files"], cwd=str(ROOT), capture_output=True, text=True, check=True
         ).stdout.split("\n")
         for f in files:
-            if not f or f.startswith("research/") or not (ROOT / f).is_file():
+            if (
+                not f
+                or f.startswith("research/")
+                or f.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf"))
+                or not (ROOT / f).is_file()
+            ):
                 continue
             data = (ROOT / f).read_bytes().decode("utf-8", "ignore").lower()
             for w in words:

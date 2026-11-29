@@ -252,7 +252,11 @@ class ManagerWindowTest(unittest.TestCase):
         ):
             self.assertIn(definition, page)
         self.assertNotIn("Cycle time =", page)
-        self.assertIn("Parts are whole percentages of that time, with the remainder in other.", page)
+        self.assertIn(
+            "percentages are shares of pooled elapsed time into building (our pre-first-test build), "
+            "waiting (named states or Blocked) and other, including hold, external gaps and rework.",
+            page,
+        )
 
     def test_custom_metrics_subset_and_order(self):
         t = self.team()
@@ -1162,6 +1166,9 @@ class RunReportTest(unittest.TestCase):
             f.write(content)
 
     def test_default_separates_running_actions_from_closed_manager(self):
+        # BETA starts on Sprint 29 so it has a running sprint without a prior closed sprint.
+        self.edit("team.csv", lambda t: t.replace(",BETA,,,", ",BETA,2026-10-27,,"))
+
         def block(t):
             data = json.loads(t)
             for row in data["revisions"]:
@@ -1180,7 +1187,8 @@ class RunReportTest(unittest.TestCase):
         self.assertIn("<h2>BETA</h2>", dm)  # BETA has no closed sprint, so no status chip
         self.assertIn("<h3>Current sprint</h3>", dm)
         beta_actions = dm.split("<h2>BETA</h2>")[1].split('<div class="foot">')[0]
-        self.assertIn("No closed sprint available for comparison.", beta_actions)
+        self.assertIn("No ended sprint:", beta_actions)
+        self.assertNotIn("No closed sprint available for comparison.", beta_actions)
         self.assertNotIn("No other delivered work items", beta_actions)
         self.assertIn("Lena Ford", dm)
         self.assertIn("<td>Now</td>", dm)
@@ -1226,6 +1234,7 @@ class RunReportTest(unittest.TestCase):
         b = Board().sprint("Sprint 29", "2026-10-27", "2026-11-07")
         b.item(10).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active")
         b.item(11, "Task", parent=10).at("2026-10-27 09:00", iteration=S29, assigned=LENA, state="Active")
+        b.item(12, "Task", parent=10).at("2026-10-27 09:00", iteration=S29, assigned=MAYA, state="Active")
         self.edit(CACHE_FILE, lambda t: json.dumps(b.cache()))
         self.edit("config.json", lambda t: t.replace('"tasks"', '"stories"'))
         self.write_notes(
@@ -1267,6 +1276,7 @@ class RunReportTest(unittest.TestCase):
         self.assertNotIn("BETA action:", out)
 
     def test_named_past_sprint_suppresses_running_actions(self):
+        self.edit("team.csv", lambda t: t.replace(",BETA,,,", ",BETA,2026-10-27,,"))
         code, out = self.run_cli("report", "--offline", "--today", "2026-11-05", "--sprint", "Sprint 28")
         self.assertEqual(code, 0, out)
         dm = self.read_report("dm_2026-11-05.html", "sprint-28")
@@ -1405,6 +1415,7 @@ class RunReportTest(unittest.TestCase):
         self.assertNotIn(f"carry-over without note: #{cid} ", out)
 
     def test_report_prints_notes_warnings_and_reads_notes(self):
+        self.edit("team.csv", lambda t: t.replace(",BETA,,,", ",BETA,2026-10-27,,"))
         os.makedirs(os.path.join(self.d, "reports", "sprint-28"))
         with open(os.path.join(self.d, "reports", "sprint-28", "notes.md"), "w") as f:
             f.write("hello there\n# ALFA\n## Summary\nRetries done.\n")

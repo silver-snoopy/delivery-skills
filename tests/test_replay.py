@@ -2,7 +2,15 @@ import json
 import unittest
 from datetime import UTC, date, datetime
 
-from ledger.replay import History, day_end, day_start, local_tz, parse_ts
+from ledger.replay import (
+    History,
+    compute_observation_bounds,
+    day_end,
+    day_start,
+    local_tz,
+    parse_ts,
+    to_us,
+)
 from tests.fixture import Board
 
 UTC = UTC
@@ -120,6 +128,44 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(c["parents"], {"9": "Parent 9"})
         self.assertEqual(c["iterations"][0]["path"], "Proj\\S1")
         self.assertEqual(c["revisions"][0]["category"], "InProgress")
+
+    def test_history_rejects_empty_revisions(self):
+        with self.assertRaises(ValueError):
+            History([], [])
+
+    def test_compute_observation_bounds_precision_and_non_utc_explicit_today(self):
+        tz_utc = local_tz("UTC")
+        # has_frac=False: whole-second fetched extends fetch_vis_bound by +1s (1_000_000 us).
+        b_whole = compute_observation_bounds("2026-11-20T12:00:00Z", date(2026, 11, 21), tz_utc, False)
+        self.assertEqual(b_whole.trusted_fetched_us, to_us(utc(2026, 11, 20, 12, 0, 0)))
+        self.assertEqual(b_whole.fetch_vis_bound, to_us(utc(2026, 11, 20, 12, 0, 1)))
+        self.assertEqual(b_whole.obs_end, b_whole.fetch_vis_bound)
+
+        # has_frac=True: fractional fetched extends fetch_vis_bound by +1 us only.
+        b_frac = compute_observation_bounds("2026-11-20T12:00:00.123456Z", date(2026, 11, 21), tz_utc, False)
+        self.assertEqual(b_frac.trusted_fetched_us, to_us(utc(2026, 11, 20, 12, 0, 0, 123456)))
+        self.assertEqual(b_frac.fetch_vis_bound, to_us(utc(2026, 11, 20, 12, 0, 0, 123457)))
+        self.assertEqual(b_frac.obs_end, b_frac.fetch_vis_bound)
+
+        # Non-UTC timezone (Europe/Zurich = UTC+1 in Nov) when day_start(today, tz) < vis:
+        # explicit_today=False keeps obs_end == vis (same-day revisions visible);
+        # explicit_today=True clamps obs_end to day_start(today, tz).
+        tz_zh = local_tz("Europe/Zurich")
+        today = date(2026, 11, 20)
+        day_start_zh_us = to_us(day_start(today, tz_zh))  # 2026-11-19T23:00:00Z
+        b_implicit = compute_observation_bounds("2026-11-20T10:00:00.000000Z", today, tz_zh, False)
+        b_explicit = compute_observation_bounds("2026-11-20T10:00:00.000000Z", today, tz_zh, True)
+        self.assertLess(day_start_zh_us, b_implicit.fetch_vis_bound)
+        self.assertEqual(b_implicit.obs_end, b_implicit.fetch_vis_bound)
+        self.assertEqual(b_implicit.settle_bound, b_implicit.trusted_fetched_us)
+        self.assertEqual(b_explicit.obs_end, day_start_zh_us)
+        self.assertEqual(b_explicit.settle_bound, day_start_zh_us)
+
+        # Verify visibility of a same-day Zurich revision (2026-11-20 09:00 CET = 08:00Z).
+        it = self.b.item(1).at("2026-11-20 09:00", state="Active")
+        h = history(it)
+        self.assertEqual(len(h.visible_events(b_implicit.obs_end)), 1)
+        self.assertEqual(len(h.visible_events(b_explicit.obs_end)), 0)
 
 
 if __name__ == "__main__":

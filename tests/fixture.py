@@ -1,8 +1,8 @@
 """Small builder for revision caches used by every test that needs board history."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
-from ledger.replay import local_tz
+from ledger.replay import local_tz, parse_ts
 
 _CATEGORY = {
     "New": "Proposed",
@@ -94,7 +94,7 @@ class Board:
         self.items.append(item)
         return item
 
-    def cache(self) -> dict:
+    def cache(self, fetched: str | None = None) -> dict:
         rows = sorted((r for i in self.items for r in i.rows), key=lambda r: (r["id"], r["rev"]))
         known = {i.id: i.title for i in self.items}  # type: Dict[int, str]
         parents = {
@@ -102,8 +102,22 @@ class Board:
             for r in rows
             if r["parent"] is not None
         }
+        if fetched is None:
+            top = datetime(2026, 11, 13, 0, 0, 0, tzinfo=UTC)
+            for r in rows:
+                cand = parse_ts(r["changed"]) + timedelta(seconds=1)
+                if cand > top:
+                    top = cand
+            for s in self.sprints:
+                if s.get("start") and s.get("end"):
+                    d0, d1 = date.fromisoformat(s["start"]), date.fromisoformat(s["end"])
+                    if 1 <= (d1 - d0).days + 1 <= 42:
+                        cand = datetime(d1.year, d1.month, d1.day, tzinfo=UTC) + timedelta(days=2)
+                        if cand > top:
+                            top = cand
+            fetched = top.strftime("%Y-%m-%dT%H:%M:%SZ")
         return {
-            "fetched": "2026-11-13T00:00:00Z",
+            "fetched": fetched,
             "levels": {"stories": ["User Story", "Product Backlog Item"], "tasks": ["Task"]},
             "iterations": sorted((dict(s) for s in self.sprints), key=lambda s: (s["start"], s["path"])),
             "revisions": rows,

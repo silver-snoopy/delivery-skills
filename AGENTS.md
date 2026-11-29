@@ -33,8 +33,8 @@ For one engineer's record run `bin/ledger person EMAIL` and give the DM the path
 | Command | What it does |
 |---|---|
 | `init` | Set up from the query, staff list and team calendar (`--yes` accepts every suggestion). |
-| `report` | Write the manager and DM reports for one sprint (`--sprint`, `--offline`, `--today`). |
-| `person` | One engineer over the team's last 6 sprints (`--offline`, `--today`). |
+| `report` | Write the manager and DM reports for one sprint (`--sprint`, `--offline`, `--today`, `--theme`). |
+| `person` | One engineer over the team's last 6 sprints (`--offline`, `--today`, `--theme`). |
 
 Run `bin/ledger COMMAND --help` for every option.
 
@@ -96,3 +96,16 @@ The manager_ card shows Delivery stats figures configured via `manager_metrics` 
 Scope changes and carry-over appear in one Scope line below the figures (showing `−K handed off` when non-empty alongside `−R removed mid-sprint`, and appending `+K other unplanned delivered` when unplanned deliveries exist outside mid-sprint additions), followed by an optional `PO feedback:` line when `po_satisfaction` is enabled and has a comment. Where the time goes (last 6 sprints) appears when `show_flow` (or per-team `teams.<TEAM>.show_flow`, default `true`) is enabled and gives the typical start-to-done time in days, split into whole percentages building, waiting (with observed waiting-state names and `Blocked` when applicable) and other, with a decorative bar; it is absent without cycle-time data. Delivered items shows a late count, an exhaustive `Origin` column (`Planned`, `Pre-sprint`, `Day 1`, `Added`, `Direct / post-sprint close`), and amber `Late` chips for any delivered work item closed after its sprint end date, with an extra `Late` column only when needed. Planned items carried over shows Work item, Title, Times carried, At sprint end, On Hold, and Reason. The trend shows rows matching `manager_metrics` in configured order (default: planned delivered, total delivered, work items per 10 PD, build time median (days), and first-time pass; plus PO satisfaction when enabled). On multi-team reports with shared roster items, the footnote notes not to sum team totals without deduplicating shared IDs.
 
 Ownership is scoped to our roster (`ours` last-or-majority active builder, with QA/PO safety across protected states). Cycle time, `team's P85`, **Ours vs rest of squad** (labeled `Lifetime cycle median` and `Lifetime P85` on a common lifetime clock), and the dedicated non-actionable **`Board hygiene & handoff notices`** panel (which never enters `notes.md` or triggers `↑`) remain in dm_ only. See [docs/metrics.md](docs/metrics.md) for the complete visual metrics and ownership reference.
+
+## Themes and style guides
+
+Optional branding is configured in `<DIR>/config.json` via `"theme"` (path to a `.css` file, ready-made theme folder, or raw style assets; relative paths resolve against `<DIR>`) and `"theme_reports"` (default `["manager"]`; opt in `"dm"` and/or `"person"`). Pass `--theme PATH|none` on `report` or `person` to override `"theme"` for one run (`none` disables theming). Always use the active `--dir` (`DIR`, `.delivery-skills` by default) — never hardcode `.delivery-skills`.
+
+- **Ready-made packs:** A `.css` file or a directory containing `theme.css` and/or `theme.json` is loaded directly by `ledger`. Never write into `<DIR>/theme/` for a ready-made pack.
+- **Preparing from raw style assets:** When the DM points to raw style assets (such as a Markdown style guide, logos, or brand tokens), or when `ledger` warns that `<DIR>/theme` is missing or does not match the configured path:
+  1. Read the assets, propose the concrete mapping (palette/font tokens, optional logo/header/footer text, and target `theme_reports`), and wait for DM confirmation.
+  2. After confirmation, write `<DIR>/theme/theme.css`, copy any chosen logo into `<DIR>/theme/`, and write `<DIR>/theme/theme.json` with `"source"` set to the canonical absolute path of the style assets. Leave the source folder untouched unless the DM explicitly asks to author a portable pack there.
+  3. Update `"theme"` (and `"theme_reports"` if requested) in `<DIR>/config.json` only from DM confirmation.
+  4. Re-run the same command with its original flags (`--dir`, `--sprint`, `--today`, `--theme`) plus `--offline` (following the cache/fresh-data rules above) and show every `warning:` line.
+- **Authoring `theme.css`:** Override documented `:root` tokens first and add targeted class rules only where needed. Preserve visibility and semantic meaning of `.private`, RAG badges, delta arrows, and `@media print`. Use system font fallbacks; do not use `@import` or non-`data:` `url(...)`; never include `</style>` or `<script>`; never put engineer names in CSS `content:` or logo assets.
+- **Editorial / prose styling:** Follow the effective theme selection (`--theme PATH`, `--theme none`, or `config.json`). When proposing `## Summary` bullets or drafting a DM-requested `## Exec note`, treat any `.md` style guide at the effective theme path as reference material subordinate to Delivery Ledger's rules (no computed or quoted figures, no engineer names, never open HTML, DM confirms every line). Never rewrite existing confirmed `notes.md` text merely because the visual theme changed.

@@ -593,13 +593,15 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             "are in the manager report. "
         )
         lines = [
-            first + "Planned = in the sprint and assigned to one of the team's engineers at the end of "
-            "its first day; work that becomes theirs later counts as added. Scope is set by the "
+            first + "A work item counts for a team when the team's engineers built it, or when nobody "
+            "built it and the team held it through review or QA. Reviewing someone else's work does "
+            "not count. Planned = in the sprint, open and owned by the team at the end of its first "
+            "day; work that the team takes on later counts as added. Scope is set by the "
             "customer's product owner. A sprint gets credit for the work items closed while on its "
-            "iteration, even after its end date. Cycle time = calendar days from our team's first owned "
-            "active or protected work to done, inclusive (used for team cycle time and P85); Ours vs rest "
+            "iteration, even after its end date. Cycle time = calendar days from the team's first owned "
+            "active or protected work to done, inclusive (used for team cycle time and P85); Team vs rest "
             "of squad uses lifetime cycle time from first active for both groups, while open ages and "
-            "operational signals start from our team's current contiguous ownership episode. We show the "
+            "operational signals start from the team's current contiguous ownership episode. The report shows the "
             "median and the 85th "
             "percentile (P85), not averages, so figures can differ from Azure DevOps widgets. Ages and "
             f"the status rule use the team's P85 over its last {TREND} sprints. "
@@ -609,7 +611,7 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             "sprints."
         ]
         lines.append(
-            f"<b>Status rule</b> (our convention, not an industry standard): GREEN = at least {round(GREEN_SHARE * 100)}% of "
+            f"<b>Status rule</b> (a local convention, not an industry standard): GREEN = at least {round(GREEN_SHARE * 100)}% of "
             "planned work items delivered, not counting removed ones, and no carry-over older than the "
             "team's P85 (or no carry-over when P85 is unavailable); AMBER = one condition missed; RED = both missed, or a "
             f"work item waiting (in a waiting state or blocked) for more than {WAIT_RED_DAYS} working days."
@@ -621,7 +623,7 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             "done use that snapshot too. There is no running carry-over or running status."
         )
         lines.append(
-            "<b>Signals</b> (our convention, not an industry standard): Stuck = waiting or On Hold "
+            "<b>Signals</b> (a local convention, not an industry standard): Stuck = waiting or On Hold "
             f"over {WAIT_RED_DAYS} working days, or older than P85 and carried in; Waiting = waiting or Blocked "
             f"over {WAIT_FLAG_DAYS} working days; On Hold = in a hold state; Chase = older than P85; No movement "
             f"= no board change for {STALE_DAYS} working days; Not started = still Proposed after working "
@@ -650,8 +652,10 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             "comparable between teams. PD = person-days available after leave. "
         )
         lines = [
-            first + "Planned = in the sprint and assigned to one of the team's engineers at the end of "
-            "its first day; work that becomes theirs later counts as added. Scope is set by the "
+            first + "A work item counts for a team when the team's engineers built it, or when nobody "
+            "built it and the team held it through review or QA. Reviewing someone else's work does "
+            "not count. Planned = in the sprint, open and owned by the team at the end of its first "
+            "day; work that the team takes on later counts as added. Scope is set by the "
             "customer's product owner. A sprint gets credit for work items closed while on its "
             f"iteration, even after its end date. {_late_footnote(teams)} "
             "Carried over = planned work items still open on this or a later sprint at sprint end; "
@@ -665,7 +669,7 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             )
         if "build_time" in enabled:
             tb.append(
-                "Build time = our team's active building time from first owned active work to the first "
+                "Build time = the team's active building time from first owned active work to the first "
                 "test handoff or delivered close, excluding waiting, hold, Blocked, external active, and "
                 "unassigned building gaps; the median of measured items delivered in the last 3 sprints."
             )
@@ -696,8 +700,8 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             )
         if show_flow:
             lines.append(
-                "Where the time goes = median calendar days touched from our start to done over the last "
-                "6 sprints; percentages are shares of pooled elapsed time into building (our pre-first-test "
+                "Where the time goes = median calendar days touched from the team's start to done over the last "
+                "6 sprints; percentages are shares of pooled elapsed time into building (the team's pre-first-test "
                 "build), waiting (named states or Blocked) and other, including hold, external gaps and rework."
             )
         if has_po:
@@ -900,7 +904,7 @@ def _dm_team(t: dict) -> str:
         ours_wait = life["waiting_share"] if "waiting_share" in life else t["waiting_share"]
         rows = [
             [
-                "<b>Our engineers</b>",
+                "<b>Team engineers</b>",
                 str(t["capacity"]["engineers"]),
                 str(len(t["delivered"])),
                 _days(life["median"]),
@@ -1025,7 +1029,7 @@ def render_person(person: Person, rows: list[dict], generated: datetime, theme: 
             _tag(
                 "p",
                 "This page lists what the board recorded, not an assessment. Cycle "
-                "time = calendar days from our team's first owned work to done, inclusive.",
+                "time = calendar days from the team's first owned work to done, inclusive.",
             )
             + _tag("p", "Per-person reporting may fall under local labour law and works-council rules.")
             + _brand_footer(theme),

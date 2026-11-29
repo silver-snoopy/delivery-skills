@@ -1827,7 +1827,7 @@ class CodeReviewRegressionTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;&amp;&quot;quote&quot;", dm_notices)
         self.assertNotIn("<script>", dm_notices)
 
-        # 2. render_dm: rescued item where ours_lifetime differs from cycle -> Ours vs rest of squad uses ours_lifetime.
+        # 2. render_dm: rescued item where ours_lifetime differs from cycle -> Team vs rest of squad uses ours_lifetime.
         b_rescue = spec_board()
         (
             b_rescue.item(1, area="Proj\\Core")
@@ -1846,7 +1846,7 @@ class CodeReviewRegressionTests(unittest.TestCase):
         dm_rescue = render_dm("S29", [res_rescue], gen)
         self.assertIn("<th>Lifetime cycle median</th><th>Lifetime P85</th>", dm_rescue)
         self.assertIn(
-            "<td><b>Our engineers</b></td><td>1</td><td>1</td><td>23 d</td><td>23 d</td>", dm_rescue
+            "<td><b>Team engineers</b></td><td>1</td><td>1</td><td>23 d</td><td>23 d</td>", dm_rescue
         )
 
         # 3. render_manager: partial measured build count + other_unplanned Scope suffix + 3 unplanned origins.
@@ -2091,7 +2091,7 @@ class CodeReviewRegressionTests(unittest.TestCase):
                     [(n["id"], n["kind"]) for n in res["notices"]], [(1, "external_handoff_away")]
                 )
                 text = res["notices"][0]["text"]
-                self.assertIn("(our team built 1 day)", text)
+                self.assertIn("(ALFA built 1 day)", text)
                 for forbidden in ("Maya", "Lena", MAYA, LENA, EXT):
                     self.assertNotIn(forbidden, text)
 
@@ -2105,7 +2105,7 @@ class CodeReviewRegressionTests(unittest.TestCase):
         )
         res0, _ = run_s29(b0)
         self.assertEqual([(n["id"], n["kind"]) for n in res0["notices"]], [(1, "external_handoff_away")])
-        self.assertNotIn("our team built", res0["notices"][0]["text"])
+        self.assertNotIn("ALFA built", res0["notices"][0]["text"])
 
     def test_blank_team_roster_recipient_emits_roster_handoff_notice(self):
         sam = "sam@v"

@@ -253,10 +253,17 @@ class ManagerWindowTest(unittest.TestCase):
             self.assertIn(definition, page)
         self.assertNotIn("Cycle time =", page)
         self.assertIn(
-            "percentages are shares of pooled elapsed time into building (our pre-first-test build), "
+            "percentages are shares of pooled elapsed time into building (the team's pre-first-test build), "
             "waiting (named states or Blocked) and other, including hold, external gaps and rework.",
             page,
         )
+        self.assertIn(
+            "A work item counts for a team when the team's engineers built it, or when nobody built it "
+            "and the team held it through review or QA. Reviewing someone else's work does not count.",
+            page,
+        )
+        self.assertIn("Planned = in the sprint, open and owned by the team at the end of its first day", page)
+        self.assertNotIn("our team", page.lower())
 
     def test_custom_metrics_subset_and_order(self):
         t = self.team()
@@ -613,7 +620,7 @@ class RenderTest(unittest.TestCase):
         self.assertNotRegex(page, r"(?i)\b(story|stories|task|tasks)\b")
         dm = text(render_dm("Sprint 29", teams(), GEN))
         self.assertNotIn("Counts:", dm)
-        self.assertIn("our convention, not an industry standard", dm)
+        self.assertIn("a local convention, not an industry standard", dm)
         self.assertIn("waiting (in a waiting state or blocked)", dm)
         for doc in (page, dm):
             self.assertNotIn("on the customer", doc)
@@ -640,8 +647,8 @@ class RenderTest(unittest.TestCase):
             body.startswith("Internal: delivery manager and team leads only. Not for the customer.")
         )
         self.assertLess(body.index("Ivan Holt covered support."), body.index("Last sprint:"))
-        self.assertLess(body.index("Last sprint:"), body.index("Our engineers"))
-        self.assertLess(body.index("Our engineers"), body.index("Person Work item Sprint"))
+        self.assertLess(body.index("Last sprint:"), body.index("Team engineers"))
+        self.assertLess(body.index("Team engineers"), body.index("Person Work item Sprint"))
         self.assertNotIn("Team figures", body)
         self.assertIn("Use this as context, not as a ranking.", body)
         self.assertIn("Maya Brook", body)

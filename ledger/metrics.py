@@ -1629,11 +1629,11 @@ class _Team:
                     )
             elif cls == "external":
                 our_b_us = self.totals(h, probe_us).our_build_us
-                built = f" (our team built {_fmt_build_days(our_b_us)})" if our_b_us > 0 else ""
+                built = f" ({self.team} built {_fmt_build_days(our_b_us)})" if our_b_us > 0 else ""
                 emit(
                     "external_handoff_away",
                     item_id,
-                    f"#{item_id} was handed off outside our roster{built} and is not counted for {self.team}.",
+                    f"#{item_id} was handed off outside the roster{built} and is not counted for {self.team}.",
                 )
 
         deliv_set, planned_set = set(f["delivered"]), set(f["planned"])
@@ -1651,10 +1651,10 @@ class _Team:
             if tot.ext_build_us > 0:
                 reclaimed = ev.t_eff > s0 and not any(iv.ours for iv in self.grid(h).span_ivs(s0, ev.t_eff))
                 msg = (
-                    f"#{i} was closed outside our team, but delivery credit returned to {self.team} "
+                    f"#{i} was closed outside {self.team}, but delivery credit returned to {self.team} "
                     "by build-time majority (external build time present)."
                     if reclaimed
-                    else f"#{i} was delivered by our team with external build time."
+                    else f"#{i} was delivered by {self.team} with external build time."
                 )
                 emit("external_handoff_ours", i, msg)
         for i in f["reopened"]:
@@ -1713,7 +1713,7 @@ class _Team:
                 emit(
                     "proposed_with_active_kids",
                     i,
-                    f"#{i} is still {row1['state']} while our team has active child tasks under it.",
+                    f"#{i} is still {row1['state']} while {self.team} has active child tasks under it.",
                 )
 
         for i in sorted(deliv_set | open_credited) if self._other_teams else ():
@@ -2278,7 +2278,7 @@ def _running(
                     "proposed_with_active_kids",
                     i,
                     sprint,
-                    f"#{i} is still {prow['state']} while our team has active child tasks under it.",
+                    f"#{i} is still {prow['state']} while {t.team} has active child tasks under it.",
                 )
             )
         if (

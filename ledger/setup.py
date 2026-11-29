@@ -150,11 +150,12 @@ def suggest(
         if states[s] in ("InProgress", "Resolved") and any(w in s.lower() for w in WAITING_WORDS)
     ]
     hold = [s for s in names if any(w in s.lower() for w in HOLD_WORDS)]
+    uat_re = re.compile(r"(?:^|[^a-zA-Z])uat(?:$|[^a-zA-Z])|(?<![A-Z])UAT(?![A-Z])")
     test = [
         s
         for s in names
         if states[s] in ("Proposed", "InProgress", "Resolved")
-        and any(re.search(rf"\b{w}", s.lower()) for w in TEST_WORDS)
+        and any(uat_re.search(s) if w == "uat" else w in s.lower() for w in TEST_WORDS)
     ]
     closures = {
         (r["id"], r["reason"]) for r in data["revisions"] if r["category"] in ("Completed", "Removed")

@@ -94,6 +94,8 @@ class SuggestTest(unittest.TestCase):
         b = board()
         states = (
             ("Ready for QA", "Proposed"),
+            ("Ready_for_QA", "Proposed"),
+            ("PendingUAT", "InProgress"),
             ("In Review", "InProgress"),
             ("On Hold", "InProgress"),
             ("Verify", "Resolved"),
@@ -104,13 +106,26 @@ class SuggestTest(unittest.TestCase):
             ("New", "Proposed"),
             ("Evaluation", "Proposed"),
             ("Needs Evaluation", "Proposed"),
+            ("EVALUATION", "Proposed"),
             ("Test done", "Completed"),
             ("Test removed", "Removed"),
         )
         for i, (state, category) in enumerate(states, 1):
             b.item(i).at("2026-10-06 09:00", state=state, category=category, assigned=MAYA)
         s = setup.suggest(b.cache(), STAFF, [])
-        self.assertEqual(s["test"], ["Acceptance", "Ready for QA", "Resolved", "Testing", "UAT", "Verify"])
+        self.assertEqual(
+            s["test"],
+            [
+                "Acceptance",
+                "PendingUAT",
+                "Ready for QA",
+                "Ready_for_QA",
+                "Resolved",
+                "Testing",
+                "UAT",
+                "Verify",
+            ],
+        )
         self.assertIn("In Review", s["waiting"])
         self.assertNotIn("In Review", s["test"])
         self.assertNotIn("Active", s["test"])

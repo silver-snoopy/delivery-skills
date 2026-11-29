@@ -7,9 +7,11 @@ from datetime import date
 from ledger.config import (
     DEFAULT_MANAGER_METRICS,
     KNOWN_METRICS,
+    MAX_LATE_GRACE_DAYS,
     Config,
     Person,
     email_index,
+    late_grace_days_of,
     load_config,
     merge_staff,
     parse_notes,
@@ -349,6 +351,121 @@ class ConfigTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self.load({"theme_reports": bad_reports})
+
+    def test_late_grace_days_defaults_resolution_and_positional_config(self):
+        cfg, warnings = self.load({})
+        self.assertEqual(warnings, [])
+        self.assertEqual(cfg.late_grace_days, 0)
+        self.assertEqual(late_grace_days_of(cfg, "ALFA"), 0)
+
+        # Positional construction of all pre-existing Config fields remains intact.
+        positional = Config(
+            "https://dev.azure.com/ORG",
+            "Proj",
+            "Q",
+            "UTC",
+            {"ALFA": {"count": "stories"}},
+            list(DEFAULT_MANAGER_METRICS),
+            True,
+            2,
+            [],
+            [],
+            [],
+            [],
+            [],
+            "",
+            "",
+            {},
+            {},
+            200,
+            "",
+            ["manager"],
+        )
+        self.assertEqual(positional.late_grace_days, 0)
+
+        cfg2, warnings2 = self.load(
+            {
+                "late_grace_days": 2,
+                "teams": {
+                    "alfa": {"count": "stories"},
+                    "BETA": {"count": "tasks", "late_grace_days": 0},
+                    "GAMMA": {"count": "stories", "late_grace_days": MAX_LATE_GRACE_DAYS},
+                },
+            }
+        )
+        self.assertEqual(warnings2, [])
+        self.assertEqual(late_grace_days_of(cfg2, "ALFA"), 2)
+        self.assertEqual(late_grace_days_of(cfg2, "beta"), 0)
+        self.assertEqual(late_grace_days_of(cfg2, "GAMMA"), MAX_LATE_GRACE_DAYS)
+        self.assertEqual(late_grace_days_of(cfg2, "DELTA"), 2)
+
+        # Programmatic Config without load_config() still falls back safely.
+        raw_cfg = Config(
+            late_grace_days=True,  # type: ignore[arg-type]
+            teams={
+                "ALFA": {"late_grace_days": -1},  # type: ignore[typeddict-item]
+                "BETA": {"late_grace_days": "1"},  # type: ignore[typeddict-item]
+                "GAMMA": {"late_grace_days": 3},
+            },
+        )
+        self.assertEqual(late_grace_days_of(raw_cfg, "ALFA"), 0)
+        self.assertEqual(late_grace_days_of(raw_cfg, "BETA"), 0)
+        self.assertEqual(late_grace_days_of(raw_cfg, "GAMMA"), 3)
+        raw_cfg_valid_global = Config(
+            late_grace_days=2,
+            teams={"ALFA": {"late_grace_days": 366}},
+        )
+        self.assertEqual(late_grace_days_of(raw_cfg_valid_global, "ALFA"), 2)
+
+    def test_late_grace_days_invalid_values_warn_fallback_and_clean_round_trip(self):
+        bad_values = (-1, 1.5, True, False, "1", None, [], MAX_LATE_GRACE_DAYS + 1)
+        for bad in bad_values:
+            with self.subTest(scope="global", bad=bad):
+                cfg, warnings = self.load({"late_grace_days": bad})
+                self.assertEqual(cfg.late_grace_days, 0)
+                self.assertEqual(late_grace_days_of(cfg, "ALFA"), 0)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("late_grace_days", warnings[0])
+            with self.subTest(scope="team", bad=bad):
+                cfg, warnings = self.load(
+                    {
+                        "late_grace_days": 2,
+                        "teams": {"ALFA": {"count": "stories", "late_grace_days": bad}},
+                    }
+                )
+                self.assertNotIn("late_grace_days", cfg.teams["ALFA"])
+                self.assertEqual(late_grace_days_of(cfg, "ALFA"), 2)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("ALFA", warnings[0])
+                self.assertIn("late_grace_days", warnings[0])
+
+        # load -> save -> reload produces zero warnings, persists global as 0,
+        # drops bad team override, and preserves valid explicit 0 override.
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "late_grace_days": "bad",
+                        "teams": {
+                            "ALFA": {"count": "stories", "late_grace_days": True},
+                            "BETA": {"count": "tasks", "late_grace_days": 0},
+                        },
+                    },
+                    f,
+                )
+            first_warnings: list[str] = []
+            cfg = load_config(d, first_warnings.append)
+            self.assertEqual(len(first_warnings), 2)
+            self.assertEqual(cfg.late_grace_days, 0)
+            self.assertNotIn("late_grace_days", cfg.teams["ALFA"])
+            self.assertEqual(cfg.teams["BETA"]["late_grace_days"], 0)
+            save_config(d, cfg)
+            reload_warnings: list[str] = []
+            reloaded = load_config(d, reload_warnings.append)
+            self.assertEqual(reload_warnings, [])
+            self.assertEqual(reloaded.late_grace_days, 0)
+            self.assertNotIn("late_grace_days", reloaded.teams["ALFA"])
+            self.assertEqual(reloaded.teams["BETA"]["late_grace_days"], 0)
 
 
 if __name__ == "__main__":

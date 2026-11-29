@@ -16,6 +16,7 @@ from ledger.config import (
     email_index,
     is_sprint,
     iteration_root_of,
+    late_grace_days_of,
     load_config,
     load_report_notes,
     matches_iteration_root,
@@ -24,6 +25,7 @@ from ledger.config import (
     reconcile_notes,
     root_of_iteration,
     show_flow_of,
+    valid_late_grace_days,
     write_report_notes,
 )
 from ledger.metrics import (
@@ -555,6 +557,33 @@ def _exec_team(t: dict) -> str:
     return _tag("article", "\n".join(parts), "squad")
 
 
+def _late_footnote(teams: list[dict] | None) -> str:
+    if not teams:
+        return "Late = any delivered work item closed after its sprint end date."
+    graces: list[tuple[str, int]] = []
+    for t in teams:
+        name = t.get("team", "")
+        raw = t.get("late_grace_days", 0)
+        graces.append((name if isinstance(name, str) else "", raw if valid_late_grace_days(raw) else 0))
+    distinct = {g for _, g in graces}
+    if distinct == {0}:
+        return "Late = any delivered work item closed after its sprint end date."
+    if len(distinct) == 1:
+        n = next(iter(distinct))
+        unit = "day" if n == 1 else "days"
+        return (
+            f"Late = closed after the last day of the grace window ({n} working {unit} "
+            "after its sprint end date)."
+        )
+    if all(name.strip() for name, _ in graces):
+        parts = [
+            f"{escape(name)}: {'none' if g == 0 else f'{g} working ' + ('day' if g == 1 else 'days')}"
+            for name, g in graces
+        ]
+        return f"Late = closed after its sprint end date beyond the team's grace window ({'; '.join(parts)})."
+    return "Late = closed after its sprint end date beyond each team's configured working-day grace window."
+
+
 def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = None) -> str:
     has_po = False
     if dm:
@@ -624,7 +653,7 @@ def _footnote(dm: bool, teams: list[dict] | None = None, theme: Theme | None = N
             first + "Planned = in the sprint and assigned to one of the team's engineers at the end of "
             "its first day; work that becomes theirs later counts as added. Scope is set by the "
             "customer's product owner. A sprint gets credit for work items closed while on its "
-            "iteration, even after its end date. Late = any delivered work item closed after its sprint end date. "
+            f"iteration, even after its end date. {_late_footnote(teams)} "
             "Carried over = planned work items still open on this or a later sprint at sprint end; "
             "items added mid-sprint are excluded."
         ]
@@ -1345,6 +1374,7 @@ def run_report(args, client: Client | None, out, explicit_today: bool = False) -
                 "missing": why,
                 "manager_metrics": metrics_of(cfg, team),
                 "show_flow": show_flow_of(cfg, team),
+                "late_grace_days": late_grace_days_of(cfg, team),
                 "notes": {"note": notes.note.get(team, "")},
             }
         actions[team] = team_actions(

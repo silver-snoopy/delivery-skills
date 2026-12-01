@@ -4,6 +4,7 @@ import posixpath
 import re
 import unicodedata
 import zipfile
+import zlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -13,20 +14,10 @@ NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 MIN_DAY_CELLS = 28
-MONTHS = [
-    "january",
-    "february",
-    "march",
-    "april",
-    "may",
-    "june",
-    "july",
-    "august",
-    "september",
-    "october",
-    "november",
-    "december",
-]
+_H1_MONTHS = ("january", "february", "march", "april", "may", "june")
+MONTHS = (*_H1_MONTHS, "july", "august", "september", "october", "november", "december")
+_ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, OSError, KeyError)
+_READ_ERRORS = (*_ZIP_ERRORS, IndexError, ET.ParseError, RuntimeError, NotImplementedError)
 
 
 @dataclass
@@ -63,8 +54,7 @@ def resolve_name(cal: str, names: Sequence[str], aliases: dict[str, str]) -> str
 
 
 def _col_row(ref: str) -> tuple[int, int]:
-    m = re.match(r"([A-Za-z]+)(\d+)$", ref)
-    if m is None:
+    if (m := re.match(r"([A-Za-z]+)(\d+)$", ref)) is None:
         raise ValueError(f"invalid cell reference: {ref!r}")
     col = 0
     for ch in m.group(1).upper():
@@ -122,8 +112,7 @@ def _read_sheet(z, path, shared):
             cells[_col_row(ref)] = text
     merges = []
     for m in root.iter(NS + "mergeCell"):
-        ref = m.get("ref")
-        if not ref:
+        if not (ref := m.get("ref")):
             continue
         a, _, b = ref.partition(":")
         r1, c1 = _col_row(a)
@@ -135,20 +124,18 @@ def _read_sheet(z, path, shared):
 def _day_number(text: str) -> int | None:
     try:
         f = float(text)
-    except ValueError:
+        return int(f) if f == int(f) and 1 <= f <= 31 else None
+    except (ValueError, OverflowError):
         return None
-    return int(f) if f == int(f) and 1 <= f <= 31 else None
 
 
 def _month_title(text: str) -> tuple[int, int] | None:
-    m = re.match(r"^(\d{4})-(\d{1,2})$", text)
-    if m and 1 <= int(m.group(2)) <= 12:
+    if (m := re.match(r"^(\d{4})-(\d{1,2})$", text)) and 1 <= int(m.group(2)) <= 12:
         return int(m.group(1)), int(m.group(2))
-    m = re.match(r"^([A-Za-z]+)\.?\s+(\d{4})$", text)
-    if m:
+    if m := re.match(r"^([A-Za-z]+)\.?\s+(\d{4})$", text):
         word = m.group(1).lower()
         for i, name in enumerate(MONTHS):
-            if word == name or word == name[:3]:
+            if word in (name, name[:3]):
                 return int(m.group(2)), i + 1
     return None
 
@@ -214,48 +201,49 @@ def _run_months(cells, merges, header_row, runs):
 def read_vacations(path: str, half_day_codes: Sequence[str] = ()) -> Vacations:
     result = Vacations()
     halves = {c.strip() for c in half_day_codes}
-    with zipfile.ZipFile(path) as z:
-        shared = _shared_strings(z)
-        for sheet_name, sheet_path in _sheets(z):
-            cells, merges = _read_sheet(z, sheet_path, shared)
-            header = _find_header(cells)
-            if header is None:
-                result.warnings.append(
-                    f"Sheet '{sheet_name}': no header row with Name and day numbers; skipped"
+    try:
+        with zipfile.ZipFile(path) as z:
+            shared = _shared_strings(z)
+            for sheet_name, sheet_path in _sheets(z):
+                cells, merges = _read_sheet(z, sheet_path, shared)
+                header = _find_header(cells)
+                if header is None:
+                    result.warnings.append(
+                        f"Sheet '{sheet_name}': no header row with Name and day numbers; skipped"
+                    )
+                    continue
+                header_row, name_col = header
+                runs = _runs(cells, header_row, name_col)
+                months = _run_months(cells, merges, header_row, runs)
+                if months is None:
+                    result.warnings.append(f"Sheet '{sheet_name}': no month titles found; skipped")
+                    continue
+                squad_col = next(
+                    (c for (r, c), t in cells.items() if r == header_row and t.lower() == "squad"), None
                 )
-                continue
-            header_row, name_col = header
-            runs = _runs(cells, header_row, name_col)
-            months = _run_months(cells, merges, header_row, runs)
-            if months is None:
-                result.warnings.append(f"Sheet '{sheet_name}': no month titles found; skipped")
-                continue
-            squad_col = next(
-                (c for (r, c), t in cells.items() if r == header_row and t.lower() == "squad"), None
-            )
-            col_day: dict[int, date] = {}
-            for run, ym in zip(runs, months, strict=True):
-                if ym is None:
-                    continue
-                year, month = ym
-                for c, d in run:
-                    try:
-                        col_day[c] = date(year, month, d)
-                    except ValueError:
-                        result.warnings.append(
-                            f"Sheet '{sheet_name}': day {d} does not exist in {year:04d}-{month:02d} (column {c})"
-                        )
-            result.days.update(col_day.values())
-            last_row = max(r for r, _ in cells)
-            for r in range(header_row + 1, last_row + 1):
-                name = cells.get((r, name_col))
-                if not name:
-                    continue
-                if squad_col is not None and (r, squad_col) in cells:
-                    result.squad[name] = cells[(r, squad_col)]
-                mine = result.days_off.setdefault(name, {})
-                for c, day in col_day.items():
-                    value = cells.get((r, c))
-                    if value:
-                        mine[day] = max(mine.get(day, 0.0), 0.5 if value in halves else 1.0)
+                col_day: dict[int, date] = {}
+                for run, ym in zip(runs, months, strict=True):
+                    if ym is None:
+                        continue
+                    year, month = ym
+                    for c, d in run:
+                        try:
+                            col_day[c] = date(year, month, d)
+                        except ValueError:
+                            result.warnings.append(
+                                f"Sheet '{sheet_name}': day {d} does not exist in {year:04d}-{month:02d} (column {c})"
+                            )
+                result.days.update(col_day.values())
+                last_row = max(r for r, _ in cells)
+                for r in range(header_row + 1, last_row + 1):
+                    if not (name := cells.get((r, name_col))):
+                        continue
+                    if squad_col is not None and (r, squad_col) in cells:
+                        result.squad[name] = cells[(r, squad_col)]
+                    mine = result.days_off.setdefault(name, {})
+                    for c, day in col_day.items():
+                        if value := cells.get((r, c)):
+                            mine[day] = max(mine.get(day, 0.0), 0.5 if value in halves else 1.0)
+    except _READ_ERRORS as e:
+        raise ValueError(f"could not read team calendar {path}: {e}") from e
     return result

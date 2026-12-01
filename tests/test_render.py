@@ -1563,6 +1563,14 @@ class RunReportTest(unittest.TestCase):
         self.assertIn("next: run without --offline", out)
 
     def test_online_fetch_refreshes_cache(self):
+        self.edit(
+            "config.json",
+            lambda t: (
+                t.replace('"organization": ""', '"organization": "https://dev.azure.com/acme"')
+                .replace('"project": ""', '"project": "Proj"')
+                .replace('"query": ""', '"query": "Proj\\\\Alfa"')
+            ),
+        )
         os.remove(os.path.join(self.d, CACHE_FILE))
         with mock.patch("ledger.render.fetch", return_value=board().cache()) as f:
             code, out = self.run_cli("report", "--today", "2026-11-13")
@@ -1571,6 +1579,14 @@ class RunReportTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.d, CACHE_FILE)))
 
     def test_online_fetch_merges_into_the_cache(self):
+        self.edit(
+            "config.json",
+            lambda t: (
+                t.replace('"organization": ""', '"organization": "https://dev.azure.com/acme"')
+                .replace('"project": ""', '"project": "Proj"')
+                .replace('"query": ""', '"query": "Proj\\\\Alfa"')
+            ),
+        )
         smaller = board().cache()
         smaller["revisions"] = [r for r in smaller["revisions"] if r["id"] != 104]
         with mock.patch("ledger.render.fetch", return_value=smaller) as f:

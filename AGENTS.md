@@ -32,11 +32,22 @@ For one engineer's record run `bin/ledger person EMAIL` and give the DM the path
 
 | Command | What it does |
 |---|---|
-| `init` | Set up from the query, staff list and team calendar (`--yes` accepts every suggestion). |
-| `report` | Write the manager and DM reports for one sprint (`--sprint`, `--offline`, `--today`, `--theme`). |
-| `person` | One engineer over the team's last 6 sprints (`--offline`, `--today`, `--theme`). |
+| `init` | Set up from the query, staff list and team calendar (`--yes` accepts every suggestion; `--name KEY` for multi-project configs). |
+| `report` | Write the manager and DM reports for one sprint (`--project KEY\|all`, `--sprint`, `--offline`, `--today`, `--theme`). |
+| `person` | One engineer over the team's last 6 sprints (`--project KEY`, `--offline`, `--today`, `--theme`). |
 
 Run `bin/ledger COMMAND --help` for every option.
+
+## Multi-project workspaces
+
+A workspace can manage multiple Azure DevOps projects in one `<DIR>/config.json` using shared top-level defaults (such as `organization`, `timezone`, `vacations`, `theme`, `theme_reports`, `manager_metrics`, `late_grace_days`) and a `"projects": { "PROJ-1": {...}, ... }` map. `project`, `query`, `staff`, and `teams` are project-only and are not allowed at top level in multi-project mode.
+
+- **Flag meaning: `--project` means the Azure DevOps project name on `init` (use `--name KEY` for the config key), whereas `--project KEY|all` selects the config key on `report` and `person` (`--project all` is supported on `report` only, without `--sprint`).**
+- Each project keeps its own isolated runtime folder at `<DIR>/projects/<key.lower()>/` (`team.csv`, `cache/`, `reports/`, `people/`). Prepared themes stay shared at `<DIR>/theme/`.
+- When `config.json` has multiple projects, ask the DM which project(s) to run (or `--project all` on `report`; a single-entry `"projects"` map is auto-selected on `report` and `person` only — `init` never auto-selects and always requires `--name KEY` whenever `"projects"` is present in `config.json`).
+- Ask the per-team questions in steps 3–5 **per project** under each `project: KEY` header (the same team name can appear in two projects in one batch's output). Never mix notes, action answers, or summary bullets across projects.
+- Direct roster edits to `<DIR>/projects/<key.lower()>/team.csv`, and direct per-project config edits under `projects.<KEY>` in `<DIR>/config.json`.
+- On partial `--project all` failures: show every `warning:`, `error:`, and `next:` line, give file paths only for projects that succeeded, refresh edited notes for a succeeded project with `bin/ledger report --project KEY --offline`, and never automatically re-fetch a failed project or act on `next:` without DM confirmation.
 
 ## Working with notes.md
 
@@ -106,6 +117,6 @@ Optional branding is configured in `<DIR>/config.json` via `"theme"` (path to a 
   1. Read the assets, propose the concrete mapping (palette/font tokens, optional logo/header/footer text, and target `theme_reports`), and wait for DM confirmation.
   2. After confirmation, write `<DIR>/theme/theme.css`, copy any chosen logo into `<DIR>/theme/`, and write `<DIR>/theme/theme.json` with `"source"` set to the canonical absolute path of the style assets. Leave the source folder untouched unless the DM explicitly asks to author a portable pack there.
   3. Update `"theme"` (and `"theme_reports"` if requested) in `<DIR>/config.json` only from DM confirmation.
-  4. Re-run the same command with its original flags (`--dir`, `--sprint`, `--today`, `--theme`) plus `--offline` (following the cache/fresh-data rules above) and show every `warning:` line.
+  4. Re-run the same command with its original flags (`--dir`, `--project`, `--sprint`, `--today`, `--theme`) plus `--offline` (following the cache/fresh-data rules above) and show every `warning:` line.
 - **Authoring `theme.css`:** Override documented `:root` tokens first and add targeted class rules only where needed. Preserve visibility and semantic meaning of `.private`, RAG badges, delta arrows, and `@media print`. Use system font fallbacks; do not use `@import` or non-`data:` `url(...)`; never include `</style>` or `<script>`; never put engineer names in CSS `content:` or logo assets.
 - **Editorial / prose styling:** Follow the effective theme selection (`--theme PATH`, `--theme none`, or `config.json`). When proposing `## Summary` bullets or drafting a DM-requested `## Exec note`, treat any `.md` style guide at the effective theme path as reference material subordinate to Delivery Ledger's rules (no computed or quoted figures, no engineer names, never open HTML, DM confirms every line). Never rewrite existing confirmed `notes.md` text merely because the visual theme changed.

@@ -21,10 +21,10 @@ scripts/install-skills.sh
 Ask your agent for "the sprint report", or run the three commands by hand. Working files are in `.delivery-skills/` under the current directory (`--dir` changes it).
 
 ```sh
-bin/ledger init --query Q --staff staff.txt --vacations vacations.xlsx   # team and join date per person
-bin/ledger report [--sprint S] [--theme PATH|none]                       # manager_ and dm_ files
-bin/ledger report --offline                                              # same, from the cache: after editing notes.md
-bin/ledger person EMAIL [--theme PATH|none]                              # one engineer, last 6 sprints
+bin/ledger init --query Q --staff staff.txt --vacations vacations.xlsx [--name KEY]  # team and join date per person
+bin/ledger report [--project KEY|all] [--sprint S] [--theme PATH|none]               # manager_ and dm_ files
+bin/ledger report [--project KEY|all] --offline                                      # same, from the cache: after editing notes.md
+bin/ledger person EMAIL [--project KEY] [--theme PATH|none]                          # one engineer, last 6 sprints
 ```
 
 `staff.txt` lists your people as `Name <email>;`. `vacations.xlsx` is your team calendar and is read again on every `report`. `init` asks, for each person, the team and the join date, and prints the counting levels, proposed per-team `iteration_root` (optional in `config.json` to pin a team's sprint calendar across Year/FY/Quarter/Half/PI/Release rollovers), waiting states and closure reasons it chose so you can correct `config.json`. `team.csv` can be edited afterwards; a new team name there is picked up by `report`, which warns until the team has a `count` in `config.json`. A trailing tag such as `(external)` is dropped from staff names; `squad_teams` in `config.json` maps the calendar's squad codes to team names.
@@ -34,6 +34,15 @@ Without `--sprint`, `report` takes each team's own last ended sprint. When the t
 Report prints the notes path and action prompts. Ask about each action and put the DM's answer in its Answer cell. For a carry-over, ask why it was carried over. Ask for optional notes per team. Add an executive note only if the DM asks for it. Propose summary bullets from the printed worked-on titles and have the DM confirm them. Rerun report, show every warning, and give the DM the two HTML paths. The DM reads manager_ before sending it.
 
 Optional branding can be configured in `config.json` with `"theme"` (a `.css` file, ready-made theme folder, or raw style-assets path prepared into `<dir>/theme/` by the agent) and `"theme_reports"` (default `["manager"]`; opt in `"dm"` and/or `"person"`). Pass `--theme PATH` on `report` or `person` to override `"theme"` for one run, or `--theme none` to disable theming. Themed reports remain self-contained single-file HTML.
+
+### Multi-project workspaces
+
+A single `config.json` can hold multiple Azure DevOps projects under `"projects": { "PROJ-1": { ... }, "PROJ-2": { ... } }` while sharing company-wide top-level defaults (`organization`, `timezone`, `vacations`, `theme`, `theme_reports`, `manager_metrics`, `late_grace_days`, `name_aliases`, `squad_teams`, etc.; `name_aliases` and `squad_teams` shallow-merge with per-project entries, while other fields are overridden when set on a project). `project`, `query`, `staff`, and `teams` are **project-only** and are rejected at top level when `"projects"` is present.
+
+- **Project keys:** each key under `"projects"` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, be case-insensitively unique, and must not be `"all"` (case-insensitive, reserved).
+- **Isolated layout:** each project stores its own `team.csv`, `cache/`, `reports/`, and `people/` under `<DIR>/projects/<key.lower()>/`, while `config.json` and any shared prepared `theme/` stay at `<DIR>/`.
+- **CLI flags:** **`--project NAME` sets the Azure DevOps project name on `init` (use `--name KEY` for the config key), whereas `--project KEY|all` selects the config key on `report` and `--project KEY` selects it on `person`** (`--project all` applies to `report` only and cannot be combined with `--sprint` or used on `person`). A single-entry `"projects"` map is auto-selected on `report` and `person` only (`init` always requires `--name KEY` when `"projects"` is present); when two or more projects are configured, pass `--project KEY` on `report`/`person` or `--project all` on `report`.
+- **Manual migration from a single-project workspace:** back up `<DIR>`, move `team.csv`, `cache/`, `reports/`, and `people/` into `<DIR>/projects/<key.lower()>/`, wrap project-specific fields (`project`, `query`, `staff`, `teams`, and any per-project overrides) under `"projects": { "<KEY>": { ... } }` in `config.json`, and verify with `bin/ledger report --project KEY --offline`.
 
 ## Working with notes.md
 

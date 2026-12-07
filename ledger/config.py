@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, fields
 from datetime import date
 from itertools import pairwise
@@ -15,16 +16,8 @@ from typing import Any, TypedDict
 from ledger.replay import local_tz
 from ledger.theme import DEFAULT_THEME_REPORTS, KNOWN_THEME_REPORTS
 
-DEFAULT_NOT_DELIVERED = [
-    "Removed",
-    "Won't Fix",
-    "Won't Do",
-    "Cut",
-    "Duplicate",
-    "Obsolete",
-    "Deferred",
-    "Abandoned",
-]
+_CUT_REASONS = ("Removed", "Won't Fix", "Won't Do", "Cut")
+DEFAULT_NOT_DELIVERED = [*_CUT_REASONS, "Duplicate", "Obsolete", "Deferred", "Abandoned"]
 DEFAULT_MANAGER_METRICS = ("planned", "delivered", "throughput", "build_time", "first_pass")
 KNOWN_METRICS = (*DEFAULT_MANAGER_METRICS, "po_satisfaction")
 _TEAM_KEYS = {"count", "metrics", "show_flow", "iteration_root", "late_grace_days"}
@@ -36,6 +29,8 @@ MAX_SPRINT_DAYS = 42
 MAX_LATE_GRACE_DAYS = 365
 CONFIG_FILE = "config.json"
 TEAM_COLUMNS = ["name", "email", "team", "joined", "left", "allocation"]
+PROJECT_ONLY_KEYS = frozenset({"project", "query", "staff", "teams"})
+PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass
@@ -61,11 +56,9 @@ def parse_staff(text: str, warnings: list[str] | None = None) -> list[tuple[str,
     email address are skipped with a line in `warnings`."""
     pairs = []
     for chunk in re.split(r"[;\n]", text):
-        chunk = chunk.strip()
-        if not chunk:
+        if not (chunk := chunk.strip()):
             continue
-        m = re.match(r"^(.*?)<([^>]+)>\s*$", chunk)
-        if m:
+        if m := re.match(r"^(.*?)<([^>]+)>\s*$", chunk):
             email = m.group(2).strip().lower()
             found = [(_clean_name(m.group(1)) or email.split("@")[0], email)]
         else:
@@ -91,24 +84,22 @@ def _date(text: str | None) -> date | None:
 
 def read_team(path: str) -> list[Person]:
     people: dict[str, Person] = {}
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        for row in csv.DictReader(f):
-            name = row["name"].strip()
-            email = row["email"].strip().lower()
-            person = people.get(name)
-            if person is None:
-                alloc = (row.get("allocation") or "").strip()
-                person = Person(
-                    name,
-                    [],
-                    row["team"].strip().upper(),
-                    _date(row.get("joined")),
-                    _date(row.get("left")),
-                    float(alloc) if alloc else 1.0,
-                )
-                people[name] = person
-            if email and email not in person.emails:
-                person.emails.append(email)
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                name = row["name"].strip()
+                email = row["email"].strip().lower()
+                person = people.get(name)
+                if person is None:
+                    alloc = (row.get("allocation") or "").strip()
+                    joined, left = _date(row.get("joined")), _date(row.get("left"))
+                    team = row["team"].strip().upper()
+                    person = Person(name, [], team, joined, left, float(alloc) if alloc else 1.0)
+                    people[name] = person
+                if email and email not in person.emails:
+                    person.emails.append(email)
+    except (OSError, KeyError, AttributeError, csv.Error, ValueError) as e:
+        raise ValueError(f"{path}: {e}") from e
     return list(people.values())
 
 
@@ -179,18 +170,68 @@ def _check_list(value: Any, known: tuple[str, ...], where: str, noun: str) -> No
         seen.add(item)
 
 
-def load_config(directory: str, warn: Callable[[str], None] = lambda line: None) -> Config:
-    """Read config.json; unknown keys are passed to `warn`, a bad count or time zone raises."""
+def project_dir(directory: str, key: str | None) -> str:
+    return directory if key is None else os.path.join(directory, "projects", key.lower())
+
+
+def validate_project_key(key: Any) -> str:
+    if not isinstance(key, str) or not PROJECT_KEY_RE.fullmatch(key) or key.lower() == "all":
+        raise ValueError(f"invalid project name {key!r}; use 1-64 of [A-Za-z0-9._-] (not 'all')")
+    return key
+
+
+def find_project_key(keys: list[str], name: str) -> str:
+    if match := next((k for k in keys if k.lower() == name.strip().lower()), None):
+        return match
+    raise ValueError(f"unknown project '{name.strip()}' in config.json; available: {', '.join(keys)}")
+
+
+def read_raw_config(directory: str) -> dict[str, Any]:
     with open(os.path.join(directory, CONFIG_FILE), encoding="utf-8-sig") as f:
         data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("config.json: top-level JSON value must be an object")
+    return data
+
+
+def _project_keys(data: dict[str, Any], *, allow_empty: bool = False) -> list[str] | None:
+    if "projects" not in data:
+        return None
+    if forbidden := sorted(PROJECT_ONLY_KEYS & data.keys()):
+        raise ValueError(
+            f"config.json: {', '.join(forbidden)} must be inside each 'projects' entry, not at top level"
+        )
+    projs = data["projects"]
+    if not isinstance(projs, dict) or (not projs and not allow_empty):
+        what = "an object" if allow_empty else "a non-empty object"
+        raise ValueError(f"config.json: 'projects' must be {what}")
+    seen: dict[str, str] = {}
+    for key in projs:
+        if (low := validate_project_key(key).lower()) in seen:
+            raise ValueError(f"config.json: duplicate project '{key}' (collides with '{seen[low]}')")
+        seen[low] = key
+    return list(projs)
+
+
+def project_keys(directory: str, *, allow_empty: bool = False) -> list[str] | None:
+    return _project_keys(read_raw_config(directory), allow_empty=allow_empty)
+
+
+def _build_config(data: dict[str, Any], warn: Callable[[str], None]) -> Config:
     known = {f.name for f in fields(Config)}
-    unknown = sorted(set(data) - known)
-    if unknown:
+    if unknown := sorted(set(data) - known):
         warn(f"config.json keys not recognised and ignored: {', '.join(unknown)}")
     cfg = Config(**{k: v for k, v in data.items() if k in known})
+    for k in ("organization", "project", "query", "timezone", "staff", "vacations", "theme"):
+        if not isinstance(getattr(cfg, k), str):
+            raise ValueError(f"config.json: {k} must be a string")
+    for k in ("waiting_states", "hold_states", "test_states", "not_delivered_reasons", "half_day_codes"):
+        if not isinstance(v := getattr(cfg, k), list) or not all(isinstance(x, str) for x in v):
+            raise ValueError(f"config.json: {k} must be a list of strings")
+    for k in ("history_days", "onboarding_sprints"):
+        if not isinstance(v := getattr(cfg, k), int) or isinstance(v, bool) or v < 0:
+            raise ValueError(f"config.json: {k} must be a non-negative integer")
     _check_list(cfg.manager_metrics, KNOWN_METRICS, "manager_metrics", "metric")
-    if not isinstance(cfg.theme, str):
-        raise ValueError("config.json: theme must be a string")
     _check_list(cfg.theme_reports, KNOWN_THEME_REPORTS, "theme_reports", "report")
     if not isinstance(cfg.show_flow, bool):
         raise ValueError("config.json: show_flow must be a boolean")
@@ -204,14 +245,12 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
         raise ValueError("config.json: teams must be an object")
     seen_teams: dict[str, str] = {}
     for team, entry in cfg.teams.items():
-        low = team.lower()
-        if low in seen_teams:
+        if (low := team.lower()) in seen_teams:
             raise ValueError(f"config.json: duplicate team '{team}' (collides with '{seen_teams[low]}')")
         seen_teams[low] = team
         if not isinstance(entry, dict):
             raise ValueError(f"config.json: team {team} must be an object")
-        extra = sorted(set(entry) - _TEAM_KEYS)
-        if extra:
+        if extra := sorted(set(entry) - _TEAM_KEYS):
             warn(f"config.json: team {team} has unrecognised keys ignored: {', '.join(extra)}")
         c = entry.get("count")
         is_list = isinstance(c, list) and c and all(isinstance(t, str) and t.strip() for t in c)
@@ -239,11 +278,55 @@ def load_config(directory: str, warn: Callable[[str], None] = lambda line: None)
     return cfg
 
 
-def save_config(directory: str, cfg: Config) -> None:
+def merge_project_dict(data: dict[str, Any], entry: dict[str, Any], warn: Callable[[str], None]) -> Config:
+    def _str_map(val: Any, where: str) -> dict[str, str]:
+        if not isinstance(val, dict) or not all(isinstance(x, str) for kv in val.items() for x in kv):
+            raise ValueError(f"config.json: {where} must be an object mapping strings to strings")
+        return val
+
+    merged = {k: copy.deepcopy(v) for k, v in data.items() if k != "projects"}
+    merged.update({k: copy.deepcopy(v) for k, v in entry.items() if k not in ("name_aliases", "squad_teams")})
+    for k in ("name_aliases", "squad_teams"):
+        if k in data or k in entry:
+            merged[k] = {**_str_map(data.get(k, {}), k), **_str_map(entry.get(k, {}), k)}
+    return _build_config(merged, warn)
+
+
+def load_config(
+    directory: str, warn: Callable[[str], None] = lambda line: None, project: str | None = None
+) -> Config:
+    """Read config.json (merging top-level defaults for `project` in multi-project mode);
+    unknown keys go to `warn`, invalid values raise."""
+    data = read_raw_config(directory)
+    if (keys := _project_keys(data)) is None:
+        if project is not None:
+            raise ValueError("config.json has no 'projects' map; omit --project or configure projects")
+        return _build_config(data, warn)
+    if project is None:
+        raise ValueError("config.json uses multi-project mode; pass --project NAME")
+    canonical = find_project_key(keys, project)
+    entry = data["projects"][canonical]
+    if not isinstance(entry, dict) or "projects" in entry:
+        raise ValueError(f"project {canonical}: config entry must be an object without nested 'projects'")
+    try:
+        return merge_project_dict(data, entry, warn)
+    except ValueError as e:
+        raise ValueError(f"project {canonical}: {e}") from e
+
+
+def save_config(directory: str, cfg: Config | dict[str, Any]) -> None:
     os.makedirs(directory, exist_ok=True)
-    with open(os.path.join(directory, CONFIG_FILE), "w", encoding="utf-8") as f:
-        json.dump(cfg.__dict__, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    tmp = ""
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as f:
+            tmp = f.name
+            json.dump(cfg if isinstance(cfg, dict) else cfg.__dict__, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, os.path.join(directory, CONFIG_FILE))
+    finally:
+        if tmp:
+            with suppress(OSError):
+                os.unlink(tmp)
 
 
 def team_key(mapping: dict, team: str) -> str:
@@ -486,28 +569,16 @@ def parse_notes(text: str) -> Notes:
         sec = notes.teams.get(team)
         if sec is not None and heading in ("Actions", "Resolved"):
             cells = _cells(line)
-            if (
-                cells
-                and len(cells) == 5
-                and (cells == _COLUMNS or all(re.fullmatch(r":?-+:?", c.strip()) for c in cells))
-            ):
-                continue
             if cells and len(cells) == 5:
+                if cells == _COLUMNS or all(re.fullmatch(r":?-+:?", c.strip()) for c in cells):
+                    continue
                 person, work, problem, answer, answered = cells
                 person, work, problem, answered = (v.strip() for v in (person, work, problem, answered))
                 answer = answer if answer.strip() else ""
                 item = re.match(r"^#(\d+)(?:\s|$)", work)
                 if item or work in ("–", "-", ""):
-                    sec[heading].append(
-                        dict(
-                            id=int(item[1]) if item else None,
-                            person=person,
-                            work=work,
-                            problem=problem,
-                            answer=answer,
-                            answered=answered,
-                        )
-                    )
+                    row = dict(id=int(item[1]) if item else None, person=person, work=work)
+                    sec[heading].append(dict(row, problem=problem, answer=answer, answered=answered))
                     continue
             if not line:
                 continue
@@ -526,8 +597,7 @@ def parse_notes(text: str) -> Notes:
 
 
 def _metadata(text):
-    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}) (red|amber|grey|green)(?: (.*))?", text)
-    if match:
+    if match := re.fullmatch(r"(\d{4}-\d{2}-\d{2}) (red|amber|grey|green)(?: (.*))?", text):
         try:
             date.fromisoformat(match[1])
             labels = match[3].split(", ") if match[3] else []
@@ -811,12 +881,8 @@ def _reconcile_row(
         new_sprint = ongoing and (meta.get("sprint") != row["sprint_path"] or meta.get("closed") != closed)
         worse = higher or new_kind or new_sprint
     reason_ready = not row["carry"] or _publishable_reason(meta, closed, _normal_answer(answer))
-    row.update(
-        answer=answer,
-        answered=_answered(meta),
-        worse=worse,
-        handled=bool(answer and valid and not worse and reason_ready),
-    )
+    handled = bool(answer and valid and not worse and reason_ready)
+    row.update(answer=answer, answered=_answered(meta), worse=worse, handled=handled)
     meta.update(person=row["person"], badge=row["badge"], problem=row["problem"])
     notes.state[team][key] = meta
     value = dict(row, work=f"#{row['id']} {row['title']}" if row["id"] is not None else "–")
@@ -888,17 +954,11 @@ def _markdown(notes):
                 continue
             lines.extend(["| " + " | ".join(_COLUMNS) + " |", "|---|---|---|---|---|"])
             for row in sec[heading]:
-                cells: list[str] = [
-                    row.get(k, "") for k in ("person", "work", "problem", "answer", "answered")
-                ]
+                cells = [row.get(k, "") for k in ("person", "work", "problem", "answer", "answered")]
                 if row["id"] is None and row.get("badge"):
                     prefix = row["badge"] + ": "
                     cells[2] = prefix + cells[2].removeprefix(prefix)
-
-                def _escape_cell(m: re.Match[str]) -> str:
-                    return "\\" + m.group(0)
-
-                escaped = [re.sub(r"\\(?=[\\|])|\|", _escape_cell, c) for c in cells]
+                escaped = [re.sub(r"\\(?=[\\|])|\|", lambda m: "\\" + m.group(0), c) for c in cells]
                 lines.append("| " + " | ".join(escaped) + " |")
             lines.extend(sec["_" + heading + "_raw"])
         lines.extend(sec["_extra"])

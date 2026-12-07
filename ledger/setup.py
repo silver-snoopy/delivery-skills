@@ -12,14 +12,20 @@ from ledger.config import (
     DEFAULT_NOT_DELIVERED,
     Config,
     Person,
+    _build_config,
+    _project_keys,
     is_sprint,
     load_config,
+    merge_project_dict,
     merge_staff,
     parse_staff,
+    project_dir,
+    read_raw_config,
     read_team,
     root_of_iteration,
     save_config,
     team_key,
+    validate_project_key,
     write_team,
 )
 from ledger.metrics import histories, level_of
@@ -94,10 +100,7 @@ def suggest(
     First activity within JOINED_MARGIN days of `since` is too close to the window start to infer joining."""
     squads = squads or {}
     zone = local_tz(tz)
-    by_email: dict[str, str] = {}
-    for name, emails in staff.items():
-        for e in emails:
-            by_email[e.lower()] = name
+    by_email = {e.lower(): name for name, emails in staff.items() for e in emails}
     mine: dict[str, list[dict]] = {name: [] for name in staff}
     for r in data["revisions"]:
         owner = by_email.get((r.get("assigned") or "").lower())
@@ -130,16 +133,8 @@ def suggest(
                 joined = first
         merged = list(k.emails) if k else []
         merged += [e for e in emails if e not in merged]
-        people.append(
-            {
-                "name": name,
-                "emails": merged,
-                "team": team,
-                "joined": joined,
-                "items": len({r["id"] for r in mine[name]}),
-                "area": area,
-            }
-        )
+        n_items = len({r["id"] for r in mine[name]})
+        people.append(dict(name=name, emails=merged, team=team, joined=joined, items=n_items, area=area))
     states: dict[str, str] = {}
     for r in data["revisions"]:
         states.setdefault(r["state"], r["category"])
@@ -232,12 +227,43 @@ def _match_calendar(vac, staff, cfg, ask):
 
 
 def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -> int:
-    d = args.dir
-    today = date.today()
+    d, today = args.dir, date.today()
     path = os.path.join(d, CONFIG_FILE)
     had_config = os.path.exists(path)
     warnings: list[str] = []
-    cfg = load_config(d, warnings.append) if had_config else Config()
+    raw_name = validate_project_key(args.name) if getattr(args, "name", None) is not None else None
+    raw_root = read_raw_config(d) if had_config else None
+    keys = _project_keys(raw_root, allow_empty=True) if raw_root is not None else None
+    if keys is not None and raw_name is None:
+        matched = next((k for k in keys if args.project and k.lower() == args.project.strip().lower()), None)
+        hint = (
+            f"pass --name {matched} (use --project for the Azure DevOps project name)"
+            if matched
+            else "pass --name PROJECT_KEY to initialize or update a project"
+        )
+        raise ValueError(f"config.json uses multi-project mode; {hint}")
+    if had_config and keys is None and raw_name is not None:
+        raise ValueError(
+            "existing config.json is single-project; migrate it to a 'projects' map or use a separate --dir"
+        )
+    canonical = team_key(raw_root["projects"], raw_name) if raw_root and raw_name else raw_name
+    if canonical is None:
+        cfg = _build_config(raw_root, warnings.append) if raw_root is not None else Config()
+        had_tz = had_config
+    elif raw_root is None:
+        cfg, had_tz = Config(), False
+    else:
+        cfg = (
+            load_config(d, warnings.append, project=canonical)
+            if canonical in raw_root["projects"]
+            else merge_project_dict(raw_root, {}, warnings.append)
+        )
+        had_tz = "timezone" in (raw_root["projects"].get(canonical) or {}) or "timezone" in raw_root
+    runtime_dir = project_dir(d, canonical)
+    staff_arg = args.staff if canonical is None else (args.staff or cfg.staff)
+    vac_arg = args.vacations if canonical is None else (args.vacations or cfg.vacations)
+    if not staff_arg or not vac_arg:
+        raise ValueError(f"--{'staff' if not staff_arg else 'vacations'} is required")
     org = args.org or cfg.organization or getattr(client, "org", None)
     project = args.project or cfg.project or getattr(client, "project", None)
     if client is None:
@@ -251,10 +277,12 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
                 "organization=URL project=NAME",
             )
         client = Client(org, project)
-    staff = merge_staff(parse_staff(_read(args.staff), warnings))
-    vac = read_vacations(_exists(args.vacations), cfg.half_day_codes)
+    staff = merge_staff(parse_staff(_read(staff_arg), warnings))
+    vac = read_vacations(_exists(vac_arg), cfg.half_day_codes)
+    before_aliases = dict(cfg.name_aliases)
     squads, unmatched = _match_calendar(vac, staff, cfg, ask)
-    tz = args.timezone or (cfg.timezone if had_config else machine_timezone())
+    new_aliases = {k: v for k, v in cfg.name_aliases.items() if before_aliases.get(k) != v}
+    tz = args.timezone or (cfg.timezone if had_tz else machine_timezone())
     if not tz:
         tz = "UTC"
         warnings.append(
@@ -262,14 +290,16 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
             "(for example Europe/Zurich)"
         )
     local_tz(tz)
-    team_path = os.path.join(d, TEAM_FILE)
+    if canonical is not None:
+        print(f"project: {canonical}", file=out)
+    team_path = os.path.join(runtime_dir, TEAM_FILE)
     known = read_team(team_path) if os.path.exists(team_path) else []
     emails = sorted({e for es in staff.values() for e in es})
 
     def warn(line: str) -> None:
         print(f"warning: {line}", file=out)
 
-    data = fetch(client, args.query, emails, today, cfg.history_days, warn, known=cached_ids(d))
+    data = fetch(client, args.query, emails, today, cfg.history_days, warn, known=cached_ids(runtime_dir))
     seen = {r["assigned"] for r in data["revisions"] if r["assigned"]}
     warnings += [
         f"{e} is never assigned on the board; check the sign-in email" for e in emails if e not in seen
@@ -307,15 +337,36 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
                 f"{st['tasks']} tasks, {st['stories']} stories done)"
             )
             entry["count"] = _ask_valid(ask, prompt, st["count"], _level)
-    cfg.organization, cfg.project, cfg.query, cfg.timezone = org or "", project or "", args.query, tz
-    cfg.staff, cfg.vacations = os.path.abspath(args.staff), os.path.abspath(args.vacations)
-    cfg.waiting_states = cfg.waiting_states or sug["waiting"]
-    cfg.hold_states = cfg.hold_states or sug["hold"]
-    cfg.test_states = cfg.test_states or sug["test"]
-    save_cache(d, data, warn)
-    cache = cache_path(d)
+    staff_abs = os.path.abspath(args.staff) if args.staff else cfg.staff
+    vac_abs = os.path.abspath(args.vacations) if args.vacations else cfg.vacations
+    save_cache(runtime_dir, data, warn)
+    cache = cache_path(runtime_dir)
     write_team(team_path, people)
-    save_config(d, cfg)
+    if canonical is None:
+        cfg.organization, cfg.project, cfg.query, cfg.timezone = org or "", project or "", args.query, tz
+        cfg.staff, cfg.vacations = staff_abs, vac_abs
+        for sk in ("waiting", "hold", "test"):
+            key = f"{sk}_states"
+            setattr(cfg, key, getattr(cfg, key) or sug[sk])
+        save_config(d, cfg)
+    else:
+        raw_root = raw_root or dict(organization=org or "", timezone=tz, vacations=vac_abs, projects={})
+        raw_proj = dict(raw_root["projects"].get(canonical) or {})
+        raw_proj.update(project=project or "", query=args.query, staff=staff_abs)
+        if cfg.teams:
+            raw_proj["teams"] = cfg.teams
+        for key, val in (("organization", org or ""), ("timezone", tz), ("vacations", vac_abs)):
+            if key in raw_proj or raw_root.get(key) != val:
+                raw_proj[key] = val
+        for sk in ("waiting", "hold", "test"):
+            key = f"{sk}_states"
+            if key not in raw_proj and key not in raw_root and sug[sk]:
+                raw_proj[key] = sug[sk]
+                setattr(cfg, key, sug[sk])
+        if new_aliases:
+            raw_proj["name_aliases"] = {**(raw_proj.get("name_aliases") or {}), **new_aliases}
+        raw_root["projects"][canonical] = raw_proj
+        save_config(d, raw_root)
     _summary(out, people, stats, cfg, sug, unmatched, warnings + vac.warnings, [path, team_path, cache])
     return 0
 

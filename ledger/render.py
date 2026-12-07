@@ -14,6 +14,7 @@ from ledger.config import (
     Person,
     carry_reasons,
     email_index,
+    find_project_key,
     is_sprint,
     iteration_root_of,
     late_grace_days_of,
@@ -21,6 +22,8 @@ from ledger.config import (
     load_report_notes,
     matches_iteration_root,
     metrics_of,
+    project_dir,
+    project_keys,
     read_team,
     reconcile_notes,
     root_of_iteration,
@@ -1052,25 +1055,49 @@ def _warn(out, line: str) -> None:
     print(f"warning: {line}", file=out)
 
 
-def _load(args, client, out):
+def _resolve_target_projects(d: str, selector: str | None, *, allow_all: bool) -> list[str] | None:
+    if not os.path.isfile(os.path.join(d, "config.json")):
+        raise ValueError(f"no config.json in {d}; run ledger init first")
+    if (keys := project_keys(d)) is None:
+        if selector is not None:
+            raise ValueError("config.json has no 'projects' map; omit --project or configure projects")
+        return None
+    if selector is not None:
+        if not (cleaned := selector.strip()):
+            raise ValueError("--project must not be blank")
+        if cleaned.lower() == "all":
+            if not allow_all:
+                raise ValueError("--project all is only supported on report; pass a single project name")
+            return [*keys]
+        return [find_project_key(keys, cleaned)]
+    if len(keys) == 1:
+        return [keys[0]]
+    hint = "pass --project NAME or --project all" if allow_all else "pass --project NAME"
+    raise ValueError(f"multiple projects configured in config.json ({', '.join(keys)}); {hint}")
+
+
+def _load(args, client, out, project_key: str | None = None):
     """Config, people, board history, merged calendar leave by team.csv name (combining any
     duplicate calendar aliases), today and team names from team.csv, for `report` and `person`."""
     d = args.dir
-    if not os.path.isfile(os.path.join(d, "config.json")):
-        raise ValueError(f"no config.json in {d}; run ledger init first")
 
     def warn(line: str) -> None:
         _warn(out, line)
 
-    cfg = load_config(d, warn)
-    people = read_team(os.path.join(d, "team.csv"))
+    cfg = load_config(d, warn, project=project_key)
+    runtime_dir = project_dir(d, project_key)
+    people = read_team(os.path.join(runtime_dir, "team.csv"))
     teams = sorted({p.team for p in people if p.team})
     for team in teams:
         if not any(k.lower() == team.lower() and (v or {}).get("count") for k, v in cfg.teams.items()):
+            loc = (
+                f'projects.{project_key}.teams["{team}"].count'
+                if project_key
+                else f'"teams": {{"{team}": {{"count": "stories" or "tasks"}}}}'
+            )
             _warn(
                 out,
-                f"team {team} in team.csv has no counting level in config.json; it counts stories "
-                f'(set "teams": {{"{team}": {{"count": "stories" or "tasks"}}}})',
+                f"team {team} in team.csv has no counting level in config.json; it counts stories (set {loc})",
             )
     for team in sorted(cfg.teams):
         if team.lower() not in {t.lower() for t in teams}:
@@ -1079,21 +1106,16 @@ def _load(args, client, out):
     if not cfg.vacations or not os.path.isfile(cfg.vacations):
         raise ValueError(f"team calendar not found: '{cfg.vacations}'; set \"vacations\" in config.json")
     if args.offline:
-        data = load_cache(d)
+        data = load_cache(runtime_dir)
     else:
-        data = save_cache(
-            d,
-            fetch(
-                client or Client(cfg.organization, cfg.project),
-                cfg.query,
-                sorted({e for p in people for e in p.emails}),
-                today,
-                cfg.history_days,
-                warn,
-                known=cached_ids(d),
-            ),
-            warn,
-        )
+        if client is None:
+            for k in ("organization", "project", "query"):
+                if not getattr(cfg, k).strip():
+                    raise ValueError(f"config.json: {k} is required for live board fetch")
+        ado = client or Client(cfg.organization, cfg.project)
+        emails = sorted({e for p in people for e in p.emails})
+        raw = fetch(ado, cfg.query, emails, today, cfg.history_days, warn, known=cached_ids(runtime_dir))
+        data = save_cache(runtime_dir, raw, warn)
     vac = read_vacations(cfg.vacations, cfg.half_day_codes)
     names = [p.name for p in people]
     days_off: dict[str, dict[date, float]] = {}
@@ -1176,23 +1198,6 @@ def _partition_settled(
     return settled, bool(unsettled)
 
 
-def _ended(
-    data,
-    cfg,
-    people,
-    team,
-    today,
-    *,
-    obs_end: int | None = None,
-    settle_bound: int | None = None,
-    warnings_out: list[str] | None = None,
-) -> list[dict]:
-    tz = local_tz(cfg.timezone)
-    sprints = team_sprints(data, cfg, people, team, obs_end=obs_end, today=today, warnings_out=warnings_out)
-    settled, _ = _partition_settled(sprints, team, today, tz, settle_bound, warnings_out)
-    return settled
-
-
 def _no_sprint(data: dict, cfg, people: list[Person], team: str, obs_end: int | None = None) -> str:
     """Why a team has no ended sprint."""
     if cfg_root := iteration_root_of(cfg, team):
@@ -1244,13 +1249,11 @@ def _pick(
     if wanted:
         matches = [s for ss in by_team.values() for s in ss if s["name"] == wanted]
         if not matches:
-            future = [
-                s
+            if any(
+                s["name"] == wanted and date.fromisoformat(s["end"]) >= today
                 for t in team_names
                 for s in team_sprints(data, cfg, people, t, obs_end=obs_end)
-                if s["name"] == wanted and date.fromisoformat(s["end"]) >= today
-            ]
-            if future:
+            ):
                 raise ValueError(f"sprint '{wanted}' has not ended before {today.isoformat()}")
             raise ValueError(f"no team has a sprint named '{wanted}'")
         if any(date.fromisoformat(s["end"]) >= today for s in matches):
@@ -1297,10 +1300,12 @@ def _resolve_theme(args, cfg, targets: tuple[str, ...], out) -> Theme | None:
     return load_theme(raw, base, args.dir, lambda line: _warn(out, line))
 
 
-def run_report(args, client: Client | None, out, explicit_today: bool = False) -> int:
-    """Generate manager_ and dm_ reports: compute team results, reconcile DM answers, and attach
-    scoped carry-over reasons."""
-    cfg, people, data, vac, today, team_names = _load(args, client, out)
+def _run_report_one(
+    args, client: Client | None, out, explicit_today: bool = False, project_key: str | None = None
+) -> int:
+    """Generate manager_ and dm_ reports for one project."""
+    runtime_dir = project_dir(args.dir, project_key)
+    cfg, people, data, vac, today, team_names = _load(args, client, out, project_key=project_key)
     obs_end, settle_bound = _observation_bounds(data, cfg, today, explicit_today, out)
     if not cfg.test_states and any("first_pass" in metrics_of(cfg, team) for team in team_names):
         _warn(out, "no test states in config.json; first-time pass counts reopens only")
@@ -1330,19 +1335,16 @@ def run_report(args, client: Client | None, out, explicit_today: bool = False) -
     fetched_dt = parse_ts(data["fetched"]).astimezone(tz)
     source_label = "cached board from" if args.offline else "fetched board at"
     print(f"data: {source_label} {fetched_dt.strftime('%Y-%m-%d %H:%M')}", file=out)
-    folder = os.path.join(args.dir, "reports", report_folder(name))
-    os.makedirs(folder, exist_ok=True)
+    folder = os.path.join(runtime_dir, "reports", report_folder(name))
     notes_path = os.path.join(folder, "notes.md")
-    notes = load_report_notes(args.dir, folder, picked, data["iterations"], lambda line: _warn(out, line))
+    notes = load_report_notes(runtime_dir, folder, picked, data["iterations"], lambda line: _warn(out, line))
     loaded_warnings = len(notes.warnings)
+    today_s = today.isoformat()
     running = {
-        team: next(
-            (s for s in reversed(by_team[team]) if s["start"] <= today.isoformat() <= s["end"]),
-            None,
-        )
-        if not args.sprint
-        else None
-        for team in picked
+        t: None
+        if args.sprint
+        else next((s for s in reversed(by_team[t]) if s["start"] <= today_s <= s["end"]), None)
+        for t in picked
     }
     teams = []
     actions = {}
@@ -1456,24 +1458,47 @@ def run_report(args, client: Client | None, out, explicit_today: bool = False) -
     return 0
 
 
+def run_report(args, client: Client | None, out, explicit_today: bool = False) -> int:
+    selector = getattr(args, "project", None)
+    is_all = selector is not None and selector.strip().lower() == "all"
+    if is_all and getattr(args, "sprint", None) is not None:
+        raise ValueError("--sprint cannot be used with --project all; pass a single --project NAME")
+    if args.today:
+        date.fromisoformat(args.today)
+    targets = _resolve_target_projects(args.dir, selector, allow_all=True)
+    if targets is None or not is_all:
+        key = None if targets is None else targets[0]
+        if key is not None:
+            print(f"project: {key}", file=out)
+        return _run_report_one(args, client, out, explicit_today, project_key=key)
+    failed = False
+    for i, key in enumerate(targets):
+        print(("\n" if i else "") + f"project: {key}", file=out)
+        try:
+            _run_report_one(args, client, out, explicit_today, project_key=key)
+        except (AdoError, ValueError, OSError) as e:
+            failed = True
+            print(f"error: [{key}] {str(e).removeprefix(f'project {key}: ')}", file=out)
+            if isinstance(e, AdoError) and e.next_step:
+                print(f"next: {e.next_step}", file=out)
+    return int(failed)
+
+
 def run_person(args, client: Client | None, out, explicit_today: bool = False) -> int:
-    cfg, people, data, vac, today, _ = _load(args, client, out)
+    targets = _resolve_target_projects(args.dir, getattr(args, "project", None), allow_all=False)
+    project_key = None if targets is None else targets[0]
+    if project_key is not None:
+        print(f"project: {project_key}", file=out)
+    runtime_dir = project_dir(args.dir, project_key)
+    cfg, people, data, vac, today, _ = _load(args, client, out, project_key=project_key)
     obs_end, settle_bound = _observation_bounds(data, cfg, today, explicit_today, out)
     person = email_index(people).get(args.email.strip().lower())
     if person is None:
         raise ValueError(f"no one in team.csv has the email {args.email}")
-    sprint_warnings: list[str] = []
-    settled = _ended(
-        data,
-        cfg,
-        people,
-        person.team,
-        today,
-        obs_end=obs_end,
-        settle_bound=settle_bound,
-        warnings_out=sprint_warnings,
-    )
-    for line in sprint_warnings:
+    sw: list[str] = []
+    sprints = team_sprints(data, cfg, people, person.team, obs_end=obs_end, today=today, warnings_out=sw)
+    settled, _ = _partition_settled(sprints, person.team, today, local_tz(cfg.timezone), settle_bound, sw)
+    for line in sw:
         _warn(out, line)
     theme = _resolve_theme(args, cfg, ("person",), out)
     rows = []
@@ -1505,7 +1530,7 @@ def run_person(args, client: Client | None, out, explicit_today: bool = False) -
             }
         )
     path = os.path.join(
-        args.dir, "people", f"person_{folder_name(person.name).replace(' ', '_')}_{today.isoformat()}.html"
+        runtime_dir, "people", f"person_{folder_name(person.name).replace(' ', '_')}_{today.isoformat()}.html"
     )
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:

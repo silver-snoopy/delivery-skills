@@ -7,10 +7,12 @@ from copy import deepcopy
 from datetime import date
 from unittest import mock
 
-from ledger import setup
-from ledger.ado import AdoError
+from ledger import cli, setup
+from ledger.ado import AdoError, Client
 from ledger.config import Person, load_config, read_team
 from tests.fixture import Board
+from tests.test_ado import Fake as FakeAdo
+from tests.test_ado import rev as ado_rev
 from tests.test_xlsx import build_workbook, calendar_rows
 
 MAYA, JOHN, ANA = "maya.r@vendor.example", "john.doe@vendor.example", "ana.k@vendor.example"
@@ -344,6 +346,142 @@ class InitTest(unittest.TestCase):
         self.assertEqual(reloaded.late_grace_days, 2)
         self.assertEqual(reloaded.teams["alfa"]["late_grace_days"], 0)
         self.assertEqual(reloaded.teams["alfa"]["count"], "stories")
+
+    def test_init_state_category_flag_fail_fast_persists_and_overrides(self):
+        for bad in (
+            ["NoEquals"],
+            ["=InProgress"],
+            ["   =InProgress"],
+            ["Legacy="],
+            ["Legacy=Bogus"],
+            ["Legacy=InProgress", "legacy=Completed"],
+            [123],
+        ):
+            with (
+                self.subTest(bad=bad),
+                mock.patch("ledger.setup.az_defaults") as m_az,
+                mock.patch("ledger.setup._match_calendar") as m_cal,
+                mock.patch("ledger.setup.fetch") as m_fetch,
+                self.assertRaises(ValueError),
+            ):
+                a = self.args()
+                a.org = a.project = None
+                a.state_category = bad
+                setup.run_init(a, None, lambda p, d: d, io.StringIO())
+            m_az.assert_not_called()
+            m_cal.assert_not_called()
+            m_fetch.assert_not_called()
+            self.assertFalse(os.path.exists(self.d))
+
+        revs = [
+            ado_rev(1, 1, state="Legacy Review", assigned=MAYA, iteration="Proj\\S1"),
+            ado_rev(1, 2, state="A=B", assigned=MAYA, iteration="Proj\\S1"),
+            ado_rev(1, 3, state="Closed", assigned=MAYA, iteration="Proj\\S1"),
+        ]
+        client = Client("https://dev.azure.com/org", "P", FakeAdo(revisions=revs, wiql_ids=(1,)))
+
+        out_fail = io.StringIO()
+        code_fail = cli.main(
+            [
+                "--dir",
+                self.d,
+                "init",
+                "--query",
+                "Proj\\Claims",
+                "--staff",
+                self.staff,
+                "--vacations",
+                self.vac,
+                "--org",
+                "https://dev.azure.com/org",
+                "--project",
+                "P",
+                "--timezone",
+                "Europe/Zurich",
+                "--yes",
+            ],
+            client=client,
+            out=out_fail,
+        )
+        self.assertEqual(code_fail, 1)
+        self.assertIn("error: unmapped work item states:", out_fail.getvalue())
+        self.assertIn("next:", out_fail.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.d, "config.json")))
+
+        out = io.StringIO()
+        code = cli.main(
+            [
+                "--dir",
+                self.d,
+                "init",
+                "--query",
+                "Proj\\Claims",
+                "--staff",
+                self.staff,
+                "--vacations",
+                self.vac,
+                "--org",
+                "https://dev.azure.com/org",
+                "--project",
+                "P",
+                "--timezone",
+                "Europe/Zurich",
+                "--state-category",
+                " Legacy Review = Proposed ",
+                "--state-category",
+                "A=B=InProgress",
+                "--yes",
+            ],
+            client=client,
+            out=out,
+        )
+        self.assertEqual(code, 0, out.getvalue())
+        cfg = load_config(self.d)
+        self.assertEqual(cfg.state_categories, {"Legacy Review": "Proposed", "A=B": "InProgress"})
+
+        out2 = io.StringIO()
+        code2 = cli.main(
+            [
+                "--dir",
+                self.d,
+                "init",
+                "--query",
+                "Proj\\Claims",
+                "--staff",
+                self.staff,
+                "--vacations",
+                self.vac,
+                "--state-category",
+                "legacy review=InProgress",
+                "--yes",
+            ],
+            client=client,
+            out=out2,
+        )
+        self.assertEqual(code2, 0, out2.getvalue())
+        reloaded = load_config(self.d)
+        self.assertEqual(reloaded.state_categories, {"A=B": "InProgress", "legacy review": "InProgress"})
+
+        out3 = io.StringIO()
+        code3 = cli.main(
+            [
+                "--dir",
+                self.d,
+                "init",
+                "--query",
+                "Proj\\Claims",
+                "--staff",
+                self.staff,
+                "--vacations",
+                self.vac,
+                "--yes",
+            ],
+            client=client,
+            out=out3,
+        )
+        self.assertEqual(code3, 0, out3.getvalue())
+        preserved = load_config(self.d)
+        self.assertEqual(preserved.state_categories, {"A=B": "InProgress", "legacy review": "InProgress"})
 
 
 if __name__ == "__main__":

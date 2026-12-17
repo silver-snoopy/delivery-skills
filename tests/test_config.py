@@ -10,10 +10,12 @@ from ledger.config import (
     MAX_LATE_GRACE_DAYS,
     Config,
     Person,
+    check_state_categories,
     email_index,
     late_grace_days_of,
     load_config,
     merge_staff,
+    merge_state_categories,
     parse_notes,
     parse_staff,
     read_team,
@@ -466,6 +468,61 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(reloaded.late_grace_days, 0)
             self.assertNotIn("late_grace_days", reloaded.teams["ALFA"])
             self.assertEqual(reloaded.teams["BETA"]["late_grace_days"], 0)
+
+    def test_state_categories_validation_round_trip_and_merge(self):
+        cfg, warnings = self.load({})
+        self.assertEqual(warnings, [])
+        self.assertEqual(cfg.state_categories, {})
+
+        with tempfile.TemporaryDirectory() as d:
+            save_config(
+                d,
+                Config(state_categories={"Legacy Review": "InProgress", "Old Done": "Completed"}),
+            )
+            reloaded = load_config(d)
+        self.assertEqual(
+            reloaded.state_categories,
+            {"Legacy Review": "InProgress", "Old Done": "Completed"},
+        )
+
+        for bad in (
+            None,
+            [],
+            "InProgress",
+            123,
+            {"": "InProgress"},
+            {"   ": "InProgress"},
+            {"Legacy": "Bogus"},
+            {"Legacy": "inprogress"},
+            {"Legacy": None},
+            {"Legacy": 123},
+            {"Legacy": ["InProgress"]},
+            {"Legacy Review": "InProgress", "legacy review": "Completed"},
+            {" Legacy ": "InProgress", "Legacy": "Completed"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.load({"state_categories": bad})
+
+        cfg_padded, warnings_padded = self.load(
+            {"state_categories": {"  Legacy Review  ": "InProgress", "\tOld Done ": "Completed"}}
+        )
+        self.assertEqual(warnings_padded, [])
+        self.assertEqual(
+            cfg_padded.state_categories,
+            {"Legacy Review": "InProgress", "Old Done": "Completed"},
+        )
+
+        with self.assertRaises(ValueError):
+            check_state_categories([(123, "InProgress")], "test")
+
+        base = {"  Legacy Review  ": "Proposed", " Old Done ": "Completed"}
+        override = {"  legacy review  ": "InProgress", " Cut State ": "Removed"}
+        merged = merge_state_categories(base, override)
+        self.assertEqual(
+            merged,
+            {"Old Done": "Completed", "legacy review": "InProgress", "Cut State": "Removed"},
+        )
+        self.assertEqual(base, {"  Legacy Review  ": "Proposed", " Old Done ": "Completed"})
 
 
 if __name__ == "__main__":

@@ -1114,7 +1114,8 @@ def _load(args, client, out, project_key: str | None = None):
                     raise ValueError(f"config.json: {k} is required for live board fetch")
         ado = client or Client(cfg.organization, cfg.project)
         emails = sorted({e for p in people for e in p.emails})
-        raw = fetch(ado, cfg.query, emails, today, cfg.history_days, warn, known=cached_ids(runtime_dir))
+        known, sc = cached_ids(runtime_dir), cfg.state_categories
+        raw = fetch(ado, cfg.query, emails, today, cfg.history_days, warn, known=known, state_categories=sc)
         data = save_cache(runtime_dir, raw, warn)
     vac = read_vacations(cfg.vacations, cfg.half_day_codes)
     names = [p.name for p in people]

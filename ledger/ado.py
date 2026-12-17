@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 
@@ -223,7 +223,12 @@ class Client:
 
     def categories(self, wtype: str) -> dict[str, str]:
         q = urllib.parse.quote(wtype, safe="")
-        res = self.http("GET", self._api(f"wit/workitemtypes/{q}/states"), None)
+        try:
+            res = self.http("GET", self._api(f"wit/workitemtypes/{q}/states"), None)
+        except AdoError as e:
+            if e.code == 404:
+                return {}
+            raise
         return {s["name"]: s.get("category") for s in res.get("value") or []}
 
     def iterations(self) -> list[dict]:
@@ -271,12 +276,16 @@ class Client:
         return {"stories": names("requirementBacklog"), "tasks": names("taskBacklog")}
 
 
-def _flatten(raw: dict, categories: dict[tuple[str, str], str]) -> dict:
+def _flatten(
+    raw: dict, categories: dict[tuple[str, str], str], fallback: Mapping[str, str] | None = None
+) -> dict:
     f = raw.get("fields") or {}
     assigned = (f.get("System.AssignedTo") or {}).get("uniqueName")
     tags = f.get("System.Tags")
     wtype, state = f.get("System.WorkItemType"), f.get("System.State")
     cat = categories.get((wtype, state)) if isinstance(wtype, str) and isinstance(state, str) else None
+    if cat is None and fallback and isinstance(state, str) and state.strip():
+        cat = fallback.get(state.strip().lower())
     return {
         "id": raw["id"],
         "rev": raw["rev"],
@@ -296,6 +305,7 @@ def _flatten(raw: dict, categories: dict[tuple[str, str], str]) -> dict:
 
 def check_rows(data: dict) -> None:
     """Raise AdoError when a revision row lacks a field or has an unknown state category."""
+    bad: dict[tuple[str, str, str | None, bool], list[object]] = {}
     for r in data["revisions"]:
         for key in ROW_KEYS:
             if key not in r:
@@ -303,11 +313,33 @@ def check_rows(data: dict) -> None:
                     f"the revisions lack the field '{key}' (work item {r.get('id')})",
                     "check that the revisions return every field and run init again",
                 )
-        if r["category"] not in CATEGORIES:
-            raise AdoError(
-                f"unknown state category '{r['category']}' (work item {r['id']})",
-                f"expected one of: {', '.join(CATEGORIES)}",
-            )
+        cat = r["category"]
+        if not isinstance(cat, str) or cat not in CATEGORIES:
+            st = r["state"]
+            if st is None:
+                st_label, mappable = "(missing state)", False
+            elif isinstance(st, str) and not st.strip():
+                st_label, mappable = "(blank state)", False
+            else:
+                st_label, mappable = f"'{st}'", isinstance(st, str)
+            row_key = (str(r["type"]), st_label, None if cat is None else str(cat), mappable)
+            ids = bad.setdefault(row_key, [])
+            if len(ids) < 3 and r["id"] not in ids:
+                ids.append(r["id"])
+    if not bad:
+        return
+    entries = [
+        f"{st} ({wt}{'' if cat is None else f", category '{cat}'"}, e.g. {', '.join(f'#{i}' for i in ids)})"
+        for (wt, st, cat, _), ids in bad.items()
+    ]
+    prefix = "unmapped work item states" if all(k[2] is None for k in bad) else "unknown state categories"
+    next_step = (
+        'map each state in config.json under "state_categories" or pass --state-category '
+        f'"STATE=CATEGORY" to init (categories: {", ".join(CATEGORIES)})'
+        if any(k[3] for k in bad)
+        else f"check that each revision has a valid state; expected one of: {', '.join(CATEGORIES)}"
+    )
+    raise AdoError(f"{prefix}: {'; '.join(entries)}", next_step)
 
 
 def fetch(
@@ -318,6 +350,7 @@ def fetch(
     history_days: int = 200,
     warn: Callable[[str], None] = lambda line: None,
     known: Sequence[int] = (),
+    state_categories: Mapping[str, str] | None = None,
 ) -> dict:
     """Revisions of the query's items, items assigned to `emails` since `history_days` before
     `today`, the `known` (cached) items, direct children of those merged items, and parent items
@@ -361,11 +394,25 @@ def fetch(
             if new_kids := sorted(extra_kids - ids):
                 ids.update(new_kids)
                 raws.extend(r for revs in pool.map(client.revisions, new_kids) for r in revs)
-    types = sorted(
-        {t for r in raws for t in [(r.get("fields") or {}).get("System.WorkItemType")] if isinstance(t, str)}
+    wtypes = ((r.get("fields") or {}).get("System.WorkItemType") for r in raws)
+    types = sorted({t for t in wtypes if isinstance(t, str) and t.strip()})
+    api_cats = {
+        (t, s): cat
+        for t in types
+        for s, cat in client.categories(t).items()
+        if isinstance(s, str) and cat in CATEGORIES
+    }
+    observed: dict[str, set[str]] = {}
+    for (_, s), cat in api_cats.items():
+        if key := s.strip().lower():
+            observed.setdefault(key, set()).add(cat)
+    fallback = {s: next(iter(cs)) for s, cs in observed.items() if len(cs) == 1}
+    fallback.update(
+        (k.strip().lower(), v)
+        for k, v in (state_categories or {}).items()
+        if isinstance(k, str) and k.strip()
     )
-    categories = {(t, state): cat for t in types for state, cat in client.categories(t).items()}
-    rows = [_flatten(raw, categories) for raw in raws]
+    rows = [_flatten(raw, api_cats, fallback) for raw in raws]
     rows.sort(key=lambda r: (r["id"], r["rev"]))
     found = {r["id"] for r in rows}
 

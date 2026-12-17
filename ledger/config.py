@@ -6,13 +6,14 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, fields
 from datetime import date
 from itertools import pairwise
 from typing import Any, TypedDict
 
+from ledger.ado import CATEGORIES
 from ledger.replay import local_tz
 from ledger.theme import DEFAULT_THEME_REPORTS, KNOWN_THEME_REPORTS
 
@@ -150,6 +151,39 @@ class Config:
     theme: str = ""
     theme_reports: list[str] = field(default_factory=lambda: list(DEFAULT_THEME_REPORTS))
     late_grace_days: int = 0
+    state_categories: dict[str, str] = field(default_factory=dict)
+
+
+def check_state_categories(items: Iterable[tuple[Any, Any]], where: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for raw_state, raw_cat in items:
+        if not isinstance(raw_state, str) or not (state := raw_state.strip()):
+            raise ValueError(f"{where}: state name must be a non-empty string, got {raw_state!r}")
+        if not isinstance(raw_cat, str) or raw_cat not in CATEGORIES:
+            raise ValueError(
+                f"{where}: state '{state}' has invalid category {raw_cat!r}; "
+                f"expected one of: {', '.join(CATEGORIES)}"
+            )
+        if (low := state.lower()) in seen:
+            raise ValueError(f"{where}: duplicate state '{state}' (collides with '{seen[low]}')")
+        seen[low] = state
+        out[state] = raw_cat
+    return out
+
+
+def _state_category_map(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("config.json: state_categories must be an object mapping state names to categories")
+    return check_state_categories(value.items(), "config.json: state_categories")
+
+
+def merge_state_categories(base: Mapping[str, str], override: Mapping[str, str]) -> dict[str, str]:
+    drop = {k.strip().lower() for k in override}
+    return {
+        **{k.strip(): v for k, v in base.items() if k.strip().lower() not in drop},
+        **{k.strip(): v for k, v in override.items()},
+    }
 
 
 def valid_late_grace_days(value: Any) -> bool:
@@ -235,6 +269,7 @@ def _build_config(data: dict[str, Any], warn: Callable[[str], None]) -> Config:
     _check_list(cfg.theme_reports, KNOWN_THEME_REPORTS, "theme_reports", "report")
     if not isinstance(cfg.show_flow, bool):
         raise ValueError("config.json: show_flow must be a boolean")
+    cfg.state_categories = _state_category_map(cfg.state_categories)
     if not valid_late_grace_days(cfg.late_grace_days):
         warn(
             f"config.json: late_grace_days must be a whole number from 0 to {MAX_LATE_GRACE_DAYS} "
@@ -284,11 +319,17 @@ def merge_project_dict(data: dict[str, Any], entry: dict[str, Any], warn: Callab
             raise ValueError(f"config.json: {where} must be an object mapping strings to strings")
         return val
 
+    merged_maps = ("name_aliases", "squad_teams", "state_categories")
     merged = {k: copy.deepcopy(v) for k, v in data.items() if k != "projects"}
-    merged.update({k: copy.deepcopy(v) for k, v in entry.items() if k not in ("name_aliases", "squad_teams")})
+    merged.update({k: copy.deepcopy(v) for k, v in entry.items() if k not in merged_maps})
     for k in ("name_aliases", "squad_teams"):
         if k in data or k in entry:
             merged[k] = {**_str_map(data.get(k, {}), k), **_str_map(entry.get(k, {}), k)}
+    if "state_categories" in data or "state_categories" in entry:
+        merged["state_categories"] = merge_state_categories(
+            _state_category_map(data.get("state_categories", {})),
+            _state_category_map(entry.get("state_categories", {})),
+        )
     return _build_config(merged, warn)
 
 

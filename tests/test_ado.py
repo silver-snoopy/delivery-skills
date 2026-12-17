@@ -19,6 +19,7 @@ from ledger.ado import (
     az_http,
     az_token,
     cache_path,
+    check_rows,
     fetch,
     load_cache,
     save_cache,
@@ -543,6 +544,279 @@ class AdoTest(unittest.TestCase):
     def test_fetch_checks_rows(self):
         with self.assertRaises(AdoError):
             fetch(self.client(Fake(revisions=[rev(1, 1, state="Weird")])), "Proj", [], date(2026, 11, 13))
+
+    def test_retired_states_report_all_unmapped_states_with_guidance(self):
+        revisions = [
+            rev(1, 1, state="Legacy Review"),
+            rev(1, 2, state="Legacy Review"),
+            rev(1, 3, state="Active"),
+            rev(2, 1, state="Legacy Review"),
+            rev(4, 1, state="Legacy Review"),
+            rev(5, 1, state="Legacy Review"),
+            rev(3, 1, state="Old Done"),
+        ]
+        revisions[6]["fields"]["System.WorkItemType"] = "Task"
+        with self.assertRaises(AdoError) as cm:
+            fetch(
+                self.client(Fake(revisions=revisions, wiql_ids=(1, 2, 3, 4, 5))),
+                "Proj",
+                [],
+                date(2026, 11, 13),
+            )
+        msg = str(cm.exception)
+        self.assertTrue(msg.startswith("unmapped work item states: "), msg)
+        self.assertIn("'Legacy Review' (User Story, e.g. #1, #2, #4)", msg)
+        self.assertNotIn("#5", msg)
+        self.assertIn("'Old Done' (Task, e.g. #3)", msg)
+        self.assertLess(msg.index("Legacy Review"), msg.index("Old Done"))
+        self.assertIn("state_categories", cm.exception.next_step)
+        self.assertIn("--state-category", cm.exception.next_step)
+
+    def test_state_categories_resolve_retired_and_preserve_live_authoritative(self):
+        revisions = [
+            rev(1, 1, state="Legacy Review"),
+            rev(1, 2, state="Active"),
+            rev(2, 1, state="Old Done"),
+        ]
+        data = fetch(
+            self.client(Fake(revisions=revisions, wiql_ids=(1, 2))),
+            "Proj",
+            [],
+            date(2026, 11, 13),
+            state_categories={
+                "  legacy review  ": "InProgress",
+                "OLD DONE": "Completed",
+                "Active": "Removed",
+            },
+        )
+        by_key = {(r["id"], r["rev"]): r["category"] for r in data["revisions"]}
+        self.assertEqual(by_key[(1, 1)], "InProgress")
+        self.assertEqual(by_key[(1, 2)], "InProgress")
+        self.assertEqual(by_key[(2, 1)], "Completed")
+
+    def test_cross_type_unambiguous_and_ambiguous_state_resolution(self):
+        bug_rev = rev(1, 1, state="Triaged")
+        bug_rev["fields"]["System.WorkItemType"] = "Bug"
+        story_triaged = rev(2, 1, state="Triaged")
+        task_shared = rev(3, 1, state="Shared")
+        task_shared["fields"]["System.WorkItemType"] = "Task"
+        story_shared = rev(4, 1, state="Shared")
+        bug_shared = rev(5, 1, state="Shared")
+        bug_shared["fields"]["System.WorkItemType"] = "Bug"
+
+        type_states = {
+            "Bug": [
+                {"name": "Triaged", "category": "Proposed"},
+                {"name": "Shared", "category": "Proposed"},
+            ],
+            "User Story": [
+                {"name": "Active", "category": "InProgress"},
+                {"name": "Shared", "category": "InProgress"},
+            ],
+            "Task": [{"name": "Active", "category": "InProgress"}],
+        }
+
+        def make_http(revs):
+            base = Fake(revisions=revs, wiql_ids=tuple(sorted({r["id"] for r in revs})))
+
+            def http(method, url, body):
+                u = unquote(url)
+                m = re.search(r"/workitemtypes/([^/]+)/states", u)
+                if m:
+                    return {"value": type_states[m.group(1)]}
+                return base(method, url, body)
+
+            return http
+
+        data = fetch(
+            self.client(make_http([bug_rev, story_triaged])),
+            "Proj",
+            [],
+            date(2026, 11, 13),
+        )
+        self.assertEqual([r["category"] for r in data["revisions"]], ["Proposed", "Proposed"])
+
+        data_override = fetch(
+            self.client(make_http([bug_rev, story_triaged])),
+            "Proj",
+            [],
+            date(2026, 11, 13),
+            state_categories={"triaged": "InProgress"},
+        )
+        by_id = {r["id"]: r["category"] for r in data_override["revisions"]}
+        self.assertEqual(by_id[1], "Proposed")
+        self.assertEqual(by_id[2], "InProgress")
+
+        ambig_revs = [bug_shared, story_shared, task_shared]
+        with self.assertRaises(AdoError) as cm:
+            fetch(self.client(make_http(ambig_revs)), "Proj", [], date(2026, 11, 13))
+        self.assertIn("'Shared' (Task, e.g. #3)", str(cm.exception))
+
+        resolved = fetch(
+            self.client(make_http(ambig_revs)),
+            "Proj",
+            [],
+            date(2026, 11, 13),
+            state_categories={"Shared": "Resolved"},
+        )
+        by_id = {r["id"]: r["category"] for r in resolved["revisions"]}
+        self.assertEqual(by_id, {3: "Resolved", 4: "InProgress", 5: "Proposed"})
+
+    def test_categories_404_returns_empty_and_other_errors_raise(self):
+        def http_with_code(code):
+            def http(method, url, body):
+                raise AdoError(f"HTTP {code}", code=code)
+
+            return http
+
+        self.assertEqual(self.client(http_with_code(404)).categories("Retired Type"), {})
+        for code in (401, 403, 500):
+            with self.subTest(code=code), self.assertRaises(AdoError) as cm:
+                self.client(http_with_code(code)).categories("User Story")
+            self.assertEqual(cm.exception.code, code)
+
+        retired_rev = rev(1, 1, state="Old State")
+        retired_rev["fields"]["System.WorkItemType"] = "Retired Type"
+        story_rev = rev(2, 1, state="Active")
+        base = Fake(revisions=[retired_rev, story_rev], wiql_ids=(1, 2))
+
+        def http(method, url, body):
+            u = unquote(url)
+            if "/workitemtypes/Retired Type/states" in u:
+                raise AdoError("HTTP 404", code=404)
+            return base(method, url, body)
+
+        data = fetch(
+            self.client(http),
+            "Proj",
+            [],
+            date(2026, 11, 13),
+            state_categories={"Old State": "Completed"},
+        )
+        by_id = {r["id"]: r["category"] for r in data["revisions"]}
+        self.assertEqual(by_id, {1: "Completed", 2: "InProgress"})
+
+    def test_none_and_blank_work_item_type_uses_state_categories_fallback(self):
+        none_type = rev(1, 1, state="Legacy Review")
+        none_type["fields"]["System.WorkItemType"] = None
+        blank_type = rev(2, 1, state="Old Done")
+        blank_type["fields"]["System.WorkItemType"] = "   "
+        http = Fake(revisions=[none_type, blank_type], wiql_ids=(1, 2))
+        data = fetch(
+            self.client(http),
+            "Proj",
+            [],
+            date(2026, 11, 13),
+            state_categories={"Legacy Review": "InProgress", "Old Done": "Completed"},
+        )
+        self.assertEqual([r["category"] for r in data["revisions"]], ["InProgress", "Completed"])
+        self.assertFalse([c for c in http.calls if "/workitemtypes/" in c[1]])
+
+    def test_unknown_direct_category_and_corrupt_unhashable_cache_rows(self):
+        with self.assertRaises(AdoError) as cm:
+            fetch(
+                self.client(Fake(revisions=[rev(1, 1, state="Legacy")], wiql_ids=(1,))),
+                "Proj",
+                [],
+                date(2026, 11, 13),
+                state_categories={"Legacy": "Bogus"},
+            )
+        self.assertTrue(str(cm.exception).startswith("unknown state categories: "), str(cm.exception))
+        self.assertIn("'Legacy' (User Story, category 'Bogus', e.g. #1)", str(cm.exception))
+
+        corrupt_row = {
+            "id": [7],
+            "rev": 1,
+            "changed": "2026-11-01T10:00:00Z",
+            "type": ["bad"],
+            "state": None,
+            "category": [],
+            "reason": "",
+            "iteration": "Proj\\S1",
+            "area": "A",
+            "assigned": None,
+            "parent": None,
+            "title": "T",
+            "tags": [],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.dirname(cache_path(d)))
+            with open(cache_path(d), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "fetched": "x",
+                        "levels": {},
+                        "iterations": [],
+                        "parents": {},
+                        "revisions": [corrupt_row],
+                    },
+                    f,
+                )
+            with self.assertRaises(AdoError) as cm:
+                load_cache(d)
+            self.assertEqual(cm.exception.next_step, "run without --offline")
+            self.assertIn("unknown state categories:", str(cm.exception))
+
+    def test_missing_and_blank_states_distinguished_and_omit_state_category_hint(self):
+        revs = [rev(1, 1, state=None), rev(2, 1, state=""), rev(3, 1, state="   ")]
+        with self.assertRaises(AdoError) as cm:
+            fetch(self.client(Fake(revisions=revs, wiql_ids=(1, 2, 3))), "Proj", [], date(2026, 11, 13))
+        msg = str(cm.exception)
+        self.assertTrue(msg.startswith("unmapped work item states: "), msg)
+        self.assertIn("(missing state) (User Story, e.g. #1)", msg)
+        self.assertIn("(blank state) (User Story, e.g. #2, #3)", msg)
+        self.assertNotIn("'None'", msg)
+        self.assertNotIn("--state-category", cm.exception.next_step)
+        self.assertNotIn("state_categories", cm.exception.next_step)
+        self.assertIn("expected one of:", cm.exception.next_step)
+
+    def test_check_rows_mixed_unmapped_and_unknown_categories(self):
+        cats = {("User Story", "Active"): "InProgress"}
+        unmapped = _flatten(rev(1, 1, state="Legacy Review"), cats)
+        unknown = _flatten(rev(2, 1, state="Weird State"), cats)
+        unknown["category"] = "Bogus"
+        with self.assertRaises(AdoError) as cm:
+            check_rows({"revisions": [unmapped, unknown]})
+        msg = str(cm.exception)
+        self.assertTrue(msg.startswith("unknown state categories: "), msg)
+        self.assertIn("'Legacy Review' (User Story, e.g. #1)", msg)
+        self.assertIn("'Weird State' (User Story, category 'Bogus', e.g. #2)", msg)
+        self.assertIn("--state-category", cm.exception.next_step)
+
+    def test_invalid_api_categories_ignored_and_direct_non_string_fallback_key_safe(self):
+        revs = [
+            rev(1, 1, state="NullCat"),
+            rev(2, 1, state="BadCat"),
+            rev(3, 1, state="Legacy"),
+        ]
+        base = Fake(revisions=revs, wiql_ids=(1, 2, 3))
+
+        def http(method, url, body):
+            u = unquote(url)
+            if "/workitemtypes/" in u and u.split("?")[0].endswith("/states"):
+                return {
+                    "value": [
+                        {"name": "NullCat", "category": None},
+                        {"name": "BadCat", "category": "Bogus"},
+                        {"name": "Active", "category": "InProgress"},
+                    ]
+                }
+            return base(method, url, body)
+
+        data = fetch(
+            self.client(http),
+            "Proj",
+            [],
+            date(2026, 11, 13),
+            state_categories={
+                123: "InProgress",  # type: ignore[dict-item]
+                "NullCat": "Proposed",
+                "BadCat": "Resolved",
+                "Legacy": "InProgress",
+            },
+        )
+        by_id = {r["id"]: r["category"] for r in data["revisions"]}
+        self.assertEqual(by_id, {1: "Proposed", 2: "Resolved", 3: "InProgress"})
 
     def test_corrupt_or_invalid_cache(self):
         with tempfile.TemporaryDirectory() as d:

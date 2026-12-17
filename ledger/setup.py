@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import date
 
-from ledger.ado import AdoError, Client, az_defaults, cache_path, cached_ids, fetch, save_cache
+from ledger.ado import CATEGORIES, AdoError, Client, az_defaults, cache_path, cached_ids, fetch, save_cache
 from ledger.config import (
     CONFIG_FILE,
     DEFAULT_NOT_DELIVERED,
@@ -14,10 +14,12 @@ from ledger.config import (
     Person,
     _build_config,
     _project_keys,
+    check_state_categories,
     is_sprint,
     load_config,
     merge_project_dict,
     merge_staff,
+    merge_state_categories,
     parse_staff,
     project_dir,
     read_raw_config,
@@ -226,7 +228,21 @@ def _match_calendar(vac, staff, cfg, ask):
     return squads, unmatched
 
 
+def _parse_state_categories(raw: Iterable[object]) -> dict[str, str]:
+    pairs: list[tuple[str, str]] = []
+    for entry in raw:
+        if not isinstance(entry, str) or "=" not in entry:
+            raise ValueError(
+                f"invalid --state-category {entry!r}; expected STATE=CATEGORY "
+                f"(categories: {', '.join(CATEGORIES)})"
+            )
+        state, cat = entry.rsplit("=", 1)
+        pairs.append((state, cat.strip()))
+    return check_state_categories(pairs, "--state-category")
+
+
 def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -> int:
+    cli_state_cats = _parse_state_categories(getattr(args, "state_category", None) or ())
     d, today = args.dir, date.today()
     path = os.path.join(d, CONFIG_FILE)
     had_config = os.path.exists(path)
@@ -259,6 +275,8 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
             else merge_project_dict(raw_root, {}, warnings.append)
         )
         had_tz = "timezone" in (raw_root["projects"].get(canonical) or {}) or "timezone" in raw_root
+    if cli_state_cats:
+        cfg.state_categories = merge_state_categories(cfg.state_categories, cli_state_cats)
     runtime_dir = project_dir(d, canonical)
     staff_arg = args.staff if canonical is None else (args.staff or cfg.staff)
     vac_arg = args.vacations if canonical is None else (args.vacations or cfg.vacations)
@@ -299,7 +317,10 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
     def warn(line: str) -> None:
         print(f"warning: {line}", file=out)
 
-    data = fetch(client, args.query, emails, today, cfg.history_days, warn, known=cached_ids(runtime_dir))
+    known_ids, sc = cached_ids(runtime_dir), cfg.state_categories
+    data = fetch(
+        client, args.query, emails, today, cfg.history_days, warn, known=known_ids, state_categories=sc
+    )
     seen = {r["assigned"] for r in data["revisions"] if r["assigned"]}
     warnings += [
         f"{e} is never assigned on the board; check the sign-in email" for e in emails if e not in seen
@@ -365,6 +386,10 @@ def run_init(args, client: Client | None, ask: Callable[[str, str], str], out) -
                 setattr(cfg, key, sug[sk])
         if new_aliases:
             raw_proj["name_aliases"] = {**(raw_proj.get("name_aliases") or {}), **new_aliases}
+        if cli_state_cats:
+            raw_proj["state_categories"] = merge_state_categories(
+                raw_proj.get("state_categories") or {}, cli_state_cats
+            )
         raw_root["projects"][canonical] = raw_proj
         save_config(d, raw_root)
     _summary(out, people, stats, cfg, sug, unmatched, warnings + vac.warnings, [path, team_path, cache])

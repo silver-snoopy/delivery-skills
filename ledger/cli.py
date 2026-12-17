@@ -22,6 +22,13 @@ def _parser() -> argparse.ArgumentParser:
     i.add_argument("--org")
     i.add_argument("--project", help="Azure DevOps project name")
     i.add_argument("--timezone")
+    i.add_argument(
+        "--state-category",
+        action="append",
+        default=[],
+        metavar="STATE=CATEGORY",
+        help="map a retired state to a category (repeatable)",
+    )
     r = sub.add_parser("report", help="write the manager and DM reports for one sprint")
     r.add_argument("--sprint", help="sprint name (default: the most recently ended sprint)")
     r.add_argument("--project", help="project key in config.json, or 'all' to run every project")

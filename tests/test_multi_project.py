@@ -266,6 +266,7 @@ class MultiProjectConfigTest(unittest.TestCase):
                     "manager_metrics": ["planned", "delivered"],
                     "late_grace_days": 1,
                     "waiting_states": ["In Review", "Waiting QA"],
+                    "state_categories": {"Legacy Review": "Proposed", "Top Old": "Completed"},
                     "name_aliases": {"Shared Cal": "Ari Pine", "Overlap": "Top Person"},
                     "squad_teams": {"Core": "ALFA", "Shared": "TOP_TEAM"},
                     "unknown_top": True,
@@ -277,6 +278,7 @@ class MultiProjectConfigTest(unittest.TestCase):
                             "organization": ORG_TWO,
                             "late_grace_days": 3,
                             "waiting_states": ["Blocked QA"],
+                            "state_categories": {"legacy review": "InProgress", "Local Cut": "Removed"},
                             "name_aliases": {"Overlap": "Proj Person", "Local Cal": "Bea Cedar"},
                             "squad_teams": {"Shared": "PROJ_TEAM", "Sub": "BETA"},
                             "teams": {"ALFA": {"count": "stories"}},
@@ -312,6 +314,10 @@ class MultiProjectConfigTest(unittest.TestCase):
             self.assertEqual(cfg1.manager_metrics, ["planned", "delivered"])
             self.assertEqual(cfg1.late_grace_days, 3)
             self.assertEqual(cfg1.waiting_states, ["Blocked QA"])
+            self.assertEqual(
+                cfg1.state_categories,
+                {"Top Old": "Completed", "legacy review": "InProgress", "Local Cut": "Removed"},
+            )
             self.assertEqual(
                 cfg1.name_aliases,
                 {"Shared Cal": "Ari Pine", "Overlap": "Proj Person", "Local Cal": "Bea Cedar"},
@@ -353,6 +359,44 @@ class MultiProjectConfigTest(unittest.TestCase):
                         with self.assertRaises(ValueError) as cm:
                             load_config(d, project="PROJ-1")
                         self.assertTrue(str(cm.exception).startswith("project PROJ-1: "), str(cm.exception))
+
+    def test_state_categories_multi_project_validation_no_masking(self):
+        for bad in (
+            None,
+            ["not-a-dict"],
+            {"Legacy": "Bogus"},
+            {"": "InProgress"},
+            {"Dup": "Proposed", "dup": "InProgress"},
+        ):
+            for level in ("top", "proj"):
+                with (
+                    self.subTest(bad=bad, level=level),
+                    tempfile.TemporaryDirectory() as d,
+                ):
+                    raw: dict = {
+                        "state_categories": {"Legacy": "InProgress"},
+                        "projects": {
+                            "PROJ-1": {
+                                "project": "P",
+                                "query": "Q",
+                                "state_categories": {"Legacy": "Completed"},
+                            },
+                            "PROJ-OK": {"project": "P2", "query": "Q2"},
+                        },
+                    }
+                    if level == "top":
+                        raw["state_categories"] = bad
+                    else:
+                        raw["projects"]["PROJ-1"]["state_categories"] = bad
+                    save_config(d, raw)
+                    with self.assertRaises(ValueError) as cm:
+                        load_config(d, project="PROJ-1")
+                    self.assertTrue(str(cm.exception).startswith("project PROJ-1: "), str(cm.exception))
+                    if level == "proj":
+                        self.assertEqual(
+                            load_config(d, project="PROJ-OK").state_categories,
+                            {"Legacy": "InProgress"},
+                        )
 
     def test_atomic_save_config_for_config_and_dict(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -737,6 +781,169 @@ class MultiProjectInitTest(unittest.TestCase):
         p_clean = read_raw_config(str(clean_dir))["projects"]["PROJ-CLEAN"]
         for state_key in ("waiting_states", "hold_states", "test_states"):
             self.assertNotIn(state_key, p_clean)
+
+    def test_init_multi_project_state_category_does_not_freeze_top_level(self):
+        save_config(
+            str(self.work),
+            {
+                "organization": ORG_ONE,
+                "timezone": "Europe/Zurich",
+                "vacations": str(self.vac),
+                "state_categories": {"Top Retired": "Proposed"},
+                "projects": {
+                    "PROJ-1": {
+                        "project": "AdoProjectOne",
+                        "query": "Q1",
+                        "staff": str(self.staff1),
+                        "state_categories": {"Local Old": "Proposed"},
+                        "teams": {"ALFA": {"count": "stories"}},
+                    }
+                },
+            },
+        )
+        seen_state_cats: list[dict[str, str]] = []
+
+        def fake_fetch(ado, query, emails, today, history_days, warn, known=(), state_categories=None):
+            seen_state_cats.append(dict(state_categories or {}))
+            return self._board_for(MAYA, area="Proj\\Alfa")
+
+        out1 = io.StringIO()
+        with mock.patch("ledger.setup.fetch", side_effect=fake_fetch):
+            code1 = cli.main(
+                ["--dir", str(self.work), "init", "--name", "PROJ-1", "--query", "Q1", "--yes"],
+                client=object(),
+                out=out1,
+            )
+        self.assertEqual(code1, 0, out1.getvalue())
+        self.assertEqual(seen_state_cats[-1], {"Top Retired": "Proposed", "Local Old": "Proposed"})
+        raw1 = read_raw_config(str(self.work))
+        self.assertEqual(raw1["projects"]["PROJ-1"]["state_categories"], {"Local Old": "Proposed"})
+
+        out2 = io.StringIO()
+        with mock.patch("ledger.setup.fetch", side_effect=fake_fetch):
+            code2 = cli.main(
+                [
+                    "--dir",
+                    str(self.work),
+                    "init",
+                    "--name",
+                    "PROJ-1",
+                    "--query",
+                    "Q1",
+                    "--state-category",
+                    "local old=InProgress",
+                    "--state-category",
+                    "New Legacy=Completed",
+                    "--yes",
+                ],
+                client=object(),
+                out=out2,
+            )
+        self.assertEqual(code2, 0, out2.getvalue())
+        self.assertEqual(
+            seen_state_cats[-1],
+            {"Top Retired": "Proposed", "local old": "InProgress", "New Legacy": "Completed"},
+        )
+        raw2 = read_raw_config(str(self.work))
+        self.assertEqual(raw2["state_categories"], {"Top Retired": "Proposed"})
+        self.assertEqual(
+            raw2["projects"]["PROJ-1"]["state_categories"],
+            {"local old": "InProgress", "New Legacy": "Completed"},
+        )
+
+        out3 = io.StringIO()
+        with mock.patch("ledger.setup.fetch", side_effect=fake_fetch):
+            code3 = cli.main(
+                [
+                    "--dir",
+                    str(self.work),
+                    "init",
+                    "--name",
+                    "PROJ-2",
+                    "--project",
+                    "AdoProjectTwo",
+                    "--query",
+                    "Q2",
+                    "--staff",
+                    str(self.staff2),
+                    "--yes",
+                ],
+                client=object(),
+                out=out3,
+            )
+        self.assertEqual(code3, 0, out3.getvalue())
+        self.assertNotIn("state_categories", read_raw_config(str(self.work))["projects"]["PROJ-2"])
+
+    def test_init_multi_project_fresh_state_category_and_reinit_normalizes_padded_keys(self):
+        fresh_dir = self.root / "fresh-multi"
+        seen_state_cats: list[dict[str, str]] = []
+
+        def fake_fetch(ado, query, emails, today, history_days, warn, known=(), state_categories=None):
+            seen_state_cats.append(dict(state_categories or {}))
+            return self._board_for(MAYA, area="Proj\\Alfa")
+
+        out1 = io.StringIO()
+        with mock.patch("ledger.setup.fetch", side_effect=fake_fetch):
+            code1 = cli.main(
+                [
+                    "--dir",
+                    str(fresh_dir),
+                    "init",
+                    "--name",
+                    "PROJ-1",
+                    "--org",
+                    ORG_ONE,
+                    "--project",
+                    "AdoProjectOne",
+                    "--query",
+                    "Q1",
+                    "--staff",
+                    str(self.staff1),
+                    "--vacations",
+                    str(self.vac),
+                    "--timezone",
+                    "Europe/Zurich",
+                    "--state-category",
+                    "Old=Completed",
+                    "--yes",
+                ],
+                client=object(),
+                out=out1,
+            )
+        self.assertEqual(code1, 0, out1.getvalue())
+        self.assertEqual(seen_state_cats[-1], {"Old": "Completed"})
+        raw1 = read_raw_config(str(fresh_dir))
+        self.assertNotIn("state_categories", raw1)
+        self.assertEqual(raw1["projects"]["PROJ-1"]["state_categories"], {"Old": "Completed"})
+
+        raw1["projects"]["PROJ-1"]["state_categories"] = {"  Old  ": "Completed"}
+        save_config(str(fresh_dir), raw1)
+
+        out2 = io.StringIO()
+        with mock.patch("ledger.setup.fetch", side_effect=fake_fetch):
+            code2 = cli.main(
+                [
+                    "--dir",
+                    str(fresh_dir),
+                    "init",
+                    "--name",
+                    "PROJ-1",
+                    "--query",
+                    "Q1",
+                    "--state-category",
+                    "  New State = InProgress ",
+                    "--yes",
+                ],
+                client=object(),
+                out=out2,
+            )
+        self.assertEqual(code2, 0, out2.getvalue())
+        self.assertEqual(seen_state_cats[-1], {"Old": "Completed", "New State": "InProgress"})
+        raw2 = read_raw_config(str(fresh_dir))
+        self.assertEqual(
+            raw2["projects"]["PROJ-1"]["state_categories"],
+            {"Old": "Completed", "New State": "InProgress"},
+        )
 
     def test_reinit_updating_staff_preserves_custom_team_csv_and_marks_left(self):
         save_config(
@@ -1562,6 +1769,7 @@ class MultiProjectReportTest(unittest.TestCase):
                 {
                     "timezone": "Europe/Zurich",
                     "vacations": vac,
+                    "state_categories": {"Top Legacy": "InProgress"},
                     "projects": {
                         "PROJ-1": {
                             "organization": ORG_ONE,
@@ -1573,6 +1781,7 @@ class MultiProjectReportTest(unittest.TestCase):
                             "organization": ORG_TWO,
                             "project": "AdoProjectTwo",
                             "query": "Q2",
+                            "state_categories": {"top legacy": "Completed", "P2 Old": "Removed"},
                             "teams": {"ALFA": {"count": "stories"}},
                         },
                     },
@@ -1590,14 +1799,14 @@ class MultiProjectReportTest(unittest.TestCase):
             _write_cache(work, _simple_board(ARI, item_id=999, title="Root Decoy").cache())
 
             created_clients: list[tuple[str, str]] = []
-            fetch_calls: list[tuple[tuple[str, str], str, set[int]]] = []
+            fetch_calls: list[tuple[tuple[str, str], str, set[int], dict[str, str]]] = []
 
             def fake_client_ctor(org: str, project: str):
                 created_clients.append((org, project))
                 return (org, project)
 
-            def fake_fetch(ado, query, emails, today, history_days, warn, known=None):
-                fetch_calls.append((ado, query, set(known or ())))
+            def fake_fetch(ado, query, emails, today, history_days, warn, known=None, state_categories=None):
+                fetch_calls.append((ado, query, set(known or ()), dict(state_categories or {})))
                 return deepcopy(b1 if query == "Q1" else b2)
 
             out = io.StringIO()
@@ -1615,8 +1824,13 @@ class MultiProjectReportTest(unittest.TestCase):
             self.assertEqual(
                 fetch_calls,
                 [
-                    ((ORG_ONE, "AdoProjectOne"), "Q1", {101}),
-                    ((ORG_TWO, "AdoProjectTwo"), "Q2", {202}),
+                    ((ORG_ONE, "AdoProjectOne"), "Q1", {101}, {"Top Legacy": "InProgress"}),
+                    (
+                        (ORG_TWO, "AdoProjectTwo"),
+                        "Q2",
+                        {202},
+                        {"top legacy": "Completed", "P2 Old": "Removed"},
+                    ),
                 ],
             )
             self.assertIn(
@@ -1679,6 +1893,7 @@ class MultiProjectReportTest(unittest.TestCase):
                         history_days,
                         warn,
                         known=None,
+                        state_categories=None,
                         *,
                         _next_step=next_step,
                         _boards=boards,
